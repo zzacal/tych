@@ -8,13 +8,15 @@ import { createTray } from './tray';
 import { createLayers } from './layers';
 import { createInspector } from './inspector';
 import { createToolbar, TEMPLATES } from './toolbar';
-import { buildExportRequest, outputSize } from './exporter';
-import { contentBounds, type Asset } from './model';
+import { buildExportRequest, outputSize, setSizeSpec, type ExportScope } from './exporter';
+import { contentBounds, type Asset, type Project } from './model';
+import { act, arrangeWith, has, nudgeResize, straighten, v4canvas, type ArrangeOrder } from './v4';
 import {
   isTauri, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
   askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, setWindowTitle,
 } from './platform';
-import { registerFiles } from './mock';
+import * as mockModule from './mock';
+import { markMissingAssets, registerFiles } from './mock';
 
 const $ = (id: string) => document.getElementById(id)!;
 const stageEl = $('stage');
@@ -206,6 +208,7 @@ async function save(saveAs = false): Promise<boolean> {
     if (!path) return false;
     await api.saveProject(path, getProject());
     actions.markSaved(path);
+    afterSaveOrDiscard();
     message(`Saved ${path}`);
     return true;
   } catch (e) {
@@ -215,11 +218,13 @@ async function save(saveAs = false): Promise<boolean> {
 }
 async function openProject() {
   try {
-    if (getUI().dirty && !(await confirmDiscard('The current collage has unsaved changes. Discard them and open another project?'))) return;
+    if (isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and open another project?'))) return;
     const path = await pickProjectOpen();
     if (!path) return;
     const p = await api.loadProject(path);
     actions.loadProject(p, path);
+    setSizeSpec(null);
+    afterSaveOrDiscard();
     prunePreviews();
     const missing = getProject().assets.filter(a => a.missing).length;
     if (missing) message(`Opened ${path} — ${plural(missing, 'photo')} not found (red outline; click in the tray to relink)`, { error: true });
@@ -231,8 +236,10 @@ async function openProject() {
 }
 async function newProject() {
   try {
-    if (getUI().dirty && !(await confirmDiscard('The current collage has unsaved changes. Discard them and start a new project?'))) return;
+    if (isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and start a new project?'))) return;
     actions.newProject();
+    setSizeSpec(null);
+    afterSaveOrDiscard();
     prunePreviews();
     message('New project');
     canvas?.fitView();
@@ -243,24 +250,57 @@ async function newProject() {
 
 // ---------- export ----------
 let exporting = false;
-async function exportImage() {
+const selectionScope = (): ExportScope | undefined => {
+  const ids = getUI().selection.filter(id => { const it = getItem(id); return it && !it.hidden; });
+  return ids.length ? { ids } : undefined;
+};
+
+/** Export the frame / everything, or (scope) only the given items cropped to their bounds. */
+async function exportImage(scope?: ExportScope) {
   if (exporting) return;
   const p = getProject();
-  if (!outputSize(p)) { message('Nothing to export — add photos, text or shapes first', { error: true }); return; }
+  if (!outputSize(p, scope)) {
+    message(scope ? 'Select something visible to export' : 'Nothing to export — add photos, text or shapes first', { error: true });
+    return;
+  }
   try {
     const outPath = await pickExportPath(p.export.format);
     if (!outPath) return;
     exporting = true; updateChrome();
     message('Exporting… preparing layers', { sticky: true });
     const { req, skippedMissing } = await buildExportRequest(getProject(), renderCtx, outPath,
-      (d, t) => message(`Exporting… preparing text and shapes ${d}/${t}`, { sticky: true }));
+      (d, t) => message(`Exporting… preparing text and shapes ${d}/${t}`, { sticky: true }), { scope });
     if (!req.layers.length) { message('Nothing to export — every photo is missing', { error: true }); return; }
     message(`Exporting… 0/${req.layers.length}`, { sticky: true });
     const r = await api.exportCollage(req);
     const skip = skippedMissing ? ` (${plural(skippedMissing, 'missing photo')} left out)` : '';
-    message(`Exported ${r.width}×${r.height} px → ${r.path}${skip}`, { error: skippedMissing > 0 });
+    message(`Exported ${scope ? 'selection ' : ''}${r.width}×${r.height} px → ${r.path}${skip}`, { error: skippedMissing > 0 });
   } catch (e) {
     message(`Export failed: ${errText(e)}`, { error: true });
+  } finally {
+    exporting = false; updateChrome();
+  }
+}
+const exportSelection = () => {
+  const scope = selectionScope();
+  if (!scope) { message('Select the items to export first', { error: true }); return; }
+  void exportImage(scope);
+};
+
+/** Copy the export (or the selection when there is one) to the clipboard as PNG. */
+async function copyPng(scope = selectionScope()) {
+  if (exporting) return;
+  if (!outputSize(getProject(), scope)) { message('Nothing to copy', { error: true }); return; }
+  exporting = true; updateChrome();
+  try {
+    message('Copying…', { sticky: true });
+    const { req, skippedMissing } = await buildExportRequest(getProject(), renderCtx, '', undefined, { scope, toClipboard: true });
+    if (!req.layers.length) { message('Nothing to copy — every photo is missing', { error: true }); return; }
+    const r = await api.copyImage(req);
+    const skip = skippedMissing ? ` (${plural(skippedMissing, 'missing photo')} left out)` : '';
+    message(`Copied ${scope ? 'selection ' : ''}${r.width}×${r.height} px PNG to the clipboard${skip}`, { error: skippedMissing > 0 });
+  } catch (e) {
+    message(`Copy failed: ${errText(e)}`, { error: true });
   } finally {
     exporting = false; updateChrome();
   }
@@ -271,6 +311,21 @@ onExportProgress((done, total) => { if (exporting) message(`Exporting… ${done}
 function arrangeNow() {
   const sel = getUI().selection.filter(id => getItem(id)?.kind === 'photo');
   actions.arrange(sel.length >= 2 ? sel : null);
+}
+/** Selected photos when >= 2 are selected, else null (= all). */
+const arrangeTargets = () => {
+  const sel = getUI().selection.filter(id => getItem(id)?.kind === 'photo');
+  return sel.length >= 2 ? sel : null;
+};
+/** Tidy ops act on the selection (>= 2 items) or everything. */
+const tidyTargets = () => (getUI().selection.length >= 2 ? getUI().selection.slice() : null);
+function tidy(op: 'pack' | 'pile' | 'straighten' | 'spreadEvenly') {
+  const ids = tidyTargets();
+  if (op === 'straighten') { straighten(ids ?? getProject().items.map(it => it.id)); return; }
+  act(op)?.(ids);
+}
+function arrangeOrdered(order: ArrangeOrder) {
+  arrangeWith(arrangeTargets(), { order });
 }
 function arrangeLabel() {
   const n = getUI().selection.filter(id => getItem(id)?.kind === 'photo').length;
@@ -303,11 +358,79 @@ const toolbar = createToolbar($('toolbar'), {
   undo, redo,
   arrange: arrangeNow,
   setTemplate: t => actions.setArrange({ template: t }),
+  tidy,
+  arrangeOrdered,
+  canTidy: op => op === 'straighten' || has(op),
+  canOrder: () => true,
   fitView: () => canvas?.fitView(),
   zoom100: () => canvas?.zoomTo100(),
   zoomOut: () => canvas?.zoomBy(1 / 1.25),
   zoomIn: () => canvas?.zoomBy(1.25),
 });
+
+// ---------- crash recovery ----------
+// Every 5 s while there are unsaved changes, the project is mirrored to api.autosave (Rust when available,
+// else localStorage). On startup an autosave newer than the last save is offered for recovery.
+const LAST_SAVE_KEY = 'tych:lastSave';
+const AUTOSAVE_MS = 5000;
+let recoveredUnsaved = false;          // recovered work counts as unsaved until saved / discarded
+let revision = 0, autosavedRevision = 0;
+function isDirty() { return getUI().dirty || recoveredUnsaved; }
+
+function afterSaveOrDiscard() {
+  recoveredUnsaved = false;
+  autosavedRevision = revision;
+  hideRecoverBar();
+  try { localStorage.setItem(LAST_SAVE_KEY, String(Date.now())); } catch { /* storage full / disabled */ }
+  void api.clearAutosave().catch(() => {});
+}
+async function autosaveTick() {
+  if (!isDirty() || revision === autosavedRevision || recoverBar) return;
+  const rev = revision;
+  try {
+    await api.autosave({ savedAt: Date.now(), projectPath: getUI().projectPath, project: structuredClone(getProject()) as Project });
+    autosavedRevision = rev;
+  } catch (e) { message(`Autosave failed: ${errText(e)}`, { error: true }); }
+}
+let recoverBar: HTMLElement | null = null;
+function hideRecoverBar() { recoverBar?.remove(); recoverBar = null; }
+async function offerRecovery() {
+  let data: api.AutosaveData | null = null;
+  try { data = await api.loadAutosave(); } catch { return; }
+  if (!data?.project) return;
+  const lastSave = Number(localStorage.getItem(LAST_SAVE_KEY) ?? 0);
+  if (!(data.savedAt > lastSave)) return;
+  const when = new Date(data.savedAt).toLocaleString();
+  const bar = document.createElement('div');
+  bar.className = 'recover-bar';
+  bar.setAttribute('role', 'alert');
+  const text = document.createElement('span');
+  const n = data.project.items?.length ?? 0;
+  text.textContent = `Recover unsaved work? ${plural(n, 'item')}${data.projectPath ? ` in ${baseName(data.projectPath)}` : ''}, autosaved ${when}.`;
+  const yes = document.createElement('button');
+  yes.type = 'button'; yes.textContent = 'Recover';
+  const no = document.createElement('button');
+  no.type = 'button'; no.textContent = 'Discard';
+  const d = data;
+  yes.addEventListener('click', () => {
+    const p = structuredClone(d.project);
+    if (!isTauri) markMissingAssets(p);
+    actions.loadProject(p, d.projectPath ?? '');
+    setSizeSpec(null);
+    prunePreviews();
+    hideRecoverBar();
+    recoveredUnsaved = true;
+    revision++;
+    updateChrome();
+    const missing = getProject().assets.filter(a => a.missing).length;
+    message(missing ? `Recovered — ${plural(missing, 'photo')} need relinking (click them in the tray)` : 'Recovered unsaved work', { error: missing > 0 });
+    requestAnimationFrame(() => canvas?.fitView());
+  });
+  no.addEventListener('click', () => { hideRecoverBar(); void api.clearAutosave().catch(() => {}); });
+  bar.append(text, yes, no);
+  recoverBar = bar;
+  stageEl.appendChild(bar);
+}
 
 const baseName = (path: string) => (path.split(/[\\/]/).pop() || path).replace(/\.tych\.json$|\.json$/i, '');
 
@@ -326,7 +449,7 @@ function statusLine() {
   if (ui.selection.length) parts.push(`${ui.selection.length} selected`);
   const missing = p.assets.filter(a => a.missing).length;
   if (missing) parts.push(`${missing} missing`);
-  parts.push(ui.dirty ? 'Unsaved' : ui.projectPath ? 'Saved' : 'Not saved yet');
+  parts.push(isDirty() ? 'Unsaved' : ui.projectPath ? 'Saved' : 'Not saved yet');
   return parts.join(' · ');
 }
 
@@ -340,16 +463,37 @@ function updateChrome() {
     hasFrame: !!p.canvas.frame, editingFrame: ui.editingFrame, canExport: !!outputSize(p),
   });
   const name = ui.projectPath ? baseName(ui.projectPath) : 'Untitled';
-  setWindowTitle(`${name}${ui.dirty ? ' •' : ''} — tych`);
+  setWindowTitle(`${name}${isDirty() ? ' •' : ''} — tych`);
 }
 
 createTray($('tray'), { stage: stageEl, canvas: () => canvas, relink: id => void relink(id), remove: id => void removeAsset(id), loadThumb });
-createLayers($('layers'));
-createInspector($('inspector'), { arrange: arrangeNow, replacePhoto: id => void replacePhoto(id) });
+createLayers($('layers'), { hover: id => v4canvas(canvas).setHoverHighlight?.(id) });
+createInspector($('inspector'), {
+  arrange: arrangeNow, replacePhoto: id => void replacePhoto(id),
+  exportImage: () => void exportImage(), exportSelection, copyPng: () => void copyPng(),
+});
 canvas = createCanvas(stageEl, { ...renderCtx, requestImage });
+
+// ---------- Recenter button (content scrolled out of view) ----------
+const recenter = document.createElement('button');
+recenter.type = 'button';
+recenter.className = 'recenter';
+recenter.textContent = 'Recenter';
+recenter.title = 'Bring the collage back into view (Shift+1)';
+recenter.hidden = true;
+recenter.addEventListener('click', () => { fitAll(); recenter.blur(); });
+stageEl.appendChild(recenter);
+{
+  const cv = v4canvas(canvas);
+  if (cv.onOffscreenChange) cv.onOffscreenChange(off => { recenter.hidden = !off; });
+  else if (cv.isContentOffscreen) setInterval(() => { recenter.hidden = !cv.isContentOffscreen!(); }, 500);
+}
+function fitAll() { const cv = v4canvas(canvas); if (cv.fitAll) cv.fitAll(); else canvas?.fitView(); }
+function fitSelection() { const cv = v4canvas(canvas); if (cv.fitSelection) cv.fitSelection(); else canvas?.fitView(); }
 
 let lastItemCount = 0;
 subscribe(() => {
+  revision++;
   prunePreviews();
   updateChrome();
   const ui = getUI();
@@ -363,12 +507,14 @@ updateChrome();
 onFileDrop((paths, at) => void importPaths(paths, docPointFor(at)));
 
 // ---------- close guard ----------
-installCloseGuard(() => getUI().dirty, async () => {
+installCloseGuard(isDirty, async () => {
   const r = await askSaveChanges();
   if (r === 'cancel') return false;
-  if (r === 'discard') return true;
+  if (r === 'discard') { await api.clearAutosave().catch(() => {}); return true; }
   return save(false);
 });
+setInterval(() => void autosaveTick(), AUTOSAVE_MS);
+void offerRecovery();
 
 // ---------- keyboard ----------
 function isTyping(t: EventTarget | null) {
@@ -386,26 +532,46 @@ function nudge(dx: number, dy: number) {
   actions.setFrames(ids.map(id => { const f = getItem(id)!.frame; return { id, frame: { x: f.x + dx, y: f.y + dy } }; }), 'nudge:' + ids.join(','));
 }
 
+function flipSelection(axis: 'flipX' | 'flipY') {
+  const photos = getUI().selection.map(id => getItem(id)).filter(it => it && it.kind === 'photo');
+  if (!photos.length) return;
+  const key = `flip:${axis}:${Date.now()}`;
+  for (const it of photos) actions.updateItem(it!.id, { adjust: { [axis]: !it!.adjust?.[axis] } }, key);
+}
+
 window.addEventListener('keydown', e => {
   const mod = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   const typing = isTyping(e.target);
   const sel = getUI().selection;
+  if (mod && e.altKey && !typing && e.code === 'KeyG') {
+    e.preventDefault();
+    act('frameSelection')?.(sel.slice());
+    return;
+  }
   if (mod && !e.altKey) {
     let handled = true;
+    const arrow = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, [number, number]>)[e.key];
     if (k === 'n' && !e.shiftKey) void newProject();
     else if (k === 'i') void addPhotos();
     else if (k === 'o') void openProject();
     else if (k === 's') void save(e.shiftKey);
+    else if (k === 'e' && e.shiftKey) exportSelection();
     else if (k === 'e') void exportImage();
     else if (typing) handled = false;                        // leave text-editing undo / copy / select-all to the field
+    else if (k === 'c' && e.shiftKey) void copyPng();
+    else if (arrow) { if (sel.length) { const st = e.shiftKey ? 50 : 10; nudgeResize(sel.slice(), arrow[0] * st, arrow[1] * st); } }
     else if (k === 'z' && e.shiftKey) redo();
     else if (k === 'z') undo();
     else if (k === 'y') redo();
     else if (k === 'a') actions.selectAll();
     else if (k === 'c') { if (sel.length) actions.copy(sel.slice()); }
     else if (k === 'v') actions.paste();
-    else if (k === 'd') { if (sel.length) actions.duplicate(sel.slice()); }
+    else if (k === 'd') {
+      // after an Alt-drag duplicate (or a previous Ctrl+D), repeat its offset + rotation; else plain duplicate
+      const again = act('duplicateRepeat')?.();
+      if (!again?.length && sel.length) actions.duplicate(sel.slice());
+    }
     else if (k === 'g') arrangeNow();
     else if (k === '0') canvas?.fitView();
     else if (k === '1') canvas?.zoomTo100();
@@ -426,7 +592,15 @@ window.addEventListener('keydown', e => {
     else if (ui.selection.length) actions.select([]);
     return;
   }
+  if (e.key === 'Enter' && ui.cropItem) { e.preventDefault(); actions.setCropItem(null); return; }
   if (e.altKey) return;
+  if (e.shiftKey && !mod) {
+    if (e.code === 'KeyH') { e.preventDefault(); flipSelection('flipX'); return; }
+    if (e.code === 'KeyV') { e.preventDefault(); flipSelection('flipY'); return; }
+    if (e.code === 'Digit1') { e.preventDefault(); fitAll(); return; }
+    if (e.code === 'Digit2') { e.preventDefault(); if (sel.length) fitSelection(); return; }
+    if (e.code === 'Digit0') { e.preventDefault(); canvas?.zoomTo100(); return; }
+  }
   if ((e.key === 'Delete' || e.key === 'Backspace') && sel.length) {
     e.preventDefault();
     actions.remove(sel.slice());
@@ -446,12 +620,14 @@ declare global {
     __tych?: {
       store: typeof store; actions: typeof actions; addFiles(files: File[]): Promise<void>;
       previewStats: typeof previewStats; readonly canvas: CanvasApi | null; renderCtx: RenderCtx; buildExportRequest: typeof buildExportRequest;
+      exportSelection(): void; copyPng(): Promise<void>; autosaveNow(): Promise<void>; mock: typeof mockModule;
     };
   }
 }
 if (!isTauri) {
   window.__tych = {
     store, actions, addFiles: (files: File[]) => importPaths(registerFiles(files)), previewStats, renderCtx, buildExportRequest,
+    exportSelection, copyPng: () => copyPng(), autosaveNow: () => { autosavedRevision = -1; return autosaveTick(); }, mock: mockModule,
     get canvas() { return canvas; },
   };
 } else if (import.meta.env.DEV) {

@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { arrangeFrames, defaultPhotoFrame, optimalPartitions, partitionRows, templateCells, OPTIMAL_PARTITION_MAX } from './arrange';
+import {
+  arrangeFrames, boxesOverlap, defaultPhotoFrame, gutterMove, mulberry32, optimalPartitions, packFrames, partitionRows, pileFrames, spreadFrames,
+  templateCells, GUTTER_MIN_SIZE, OPTIMAL_PARTITION_MAX, PILE_ROTATION,
+} from './arrange';
 import type { ArrangeOpts } from './arrange';
-import { ARRANGE_WIDTH } from './model';
+import { ARRANGE_WIDTH, rotatedBounds } from './model';
 import type { FrameRect, Template } from './model';
 
 const W = ARRANGE_WIDTH;
@@ -220,5 +223,82 @@ describe('defaultPhotoFrame', () => {
     close(b.x - a.x, 180); close(b.y - a.y, 180); close(b.w, a.w);
     const n = defaultPhotoFrame(NaN, { x: 0, y: 0 }, 0);
     close(n.w / n.h, 4 / 3);
+  });
+});
+
+describe('v4 helpers', () => {
+  const f = (x: number, y: number, w = 100, h = 80, rotation = 0): FrameRect => ({ x, y, w, h, rotation });
+  const allClear = (fs: FrameRect[]) => {
+    for (let i = 0; i < fs.length; i++)
+      for (let j = i + 1; j < fs.length; j++) expect(boxesOverlap(rotatedBounds(fs[i]), rotatedBounds(fs[j]))).toBe(false);
+  };
+  const centre = (fs: FrameRect[]) => {
+    const bs = fs.map(rotatedBounds);
+    const x0 = Math.min(...bs.map((b) => b.x)), x1 = Math.max(...bs.map((b) => b.x + b.w));
+    const y0 = Math.min(...bs.map((b) => b.y)), y1 = Math.max(...bs.map((b) => b.y + b.h));
+    return { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+  };
+
+  it('mulberry32 is deterministic and in [0,1)', () => {
+    const a = mulberry32(1), b = mulberry32(1);
+    const xs = Array.from({ length: 100 }, () => a());
+    expect(xs).toEqual(Array.from({ length: 100 }, () => b()));
+    expect(xs.every((x) => x >= 0 && x < 1)).toBe(true);
+    expect(mulberry32(2)()).not.toBe(xs[0]);
+  });
+
+  it('pileFrames: deterministic, sizes kept, rotation within ±8°, centred near the original', () => {
+    const fs = [f(0, 0), f(500, 0), f(0, 500), f(500, 500), f(1000, 1000, 200, 100)];
+    const a = pileFrames(fs, mulberry32(3)), b = pileFrames(fs, mulberry32(3));
+    expect(a).toEqual(b);
+    a.forEach((p, i) => { expect(p.w).toBe(fs[i].w); expect(p.h).toBe(fs[i].h); expect(Math.abs(p.rotation)).toBeLessThanOrEqual(PILE_ROTATION); });
+    const c0 = centre(fs), c1 = centre(a);
+    expect(Math.hypot(c1.x - c0.x, c1.y - c0.y)).toBeLessThan(60);
+    expect(pileFrames([], mulberry32(1))).toEqual([]);
+  });
+
+  it('spreadFrames removes every overlap (incl. identical positions), keeps rotation, moves little', () => {
+    const fs = [f(0, 0), f(0, 0), f(0, 0), f(10, 5, 100, 80, 20), f(300, 300)];
+    const out = spreadFrames(fs);
+    allClear(out);
+    out.forEach((p, i) => expect(p.rotation).toBe(fs[i].rotation));
+    expect(out[4]).toEqual(fs[4]);   // a non-overlapping item does not move
+    const two = spreadFrames([f(0, 0), f(90, 0)]);   // 10 overlap in x → each moves ~5
+    expect(Math.abs(two[0].x + 5)).toBeLessThan(0.01);
+    expect(Math.abs(two[1].x - 95)).toBeLessThan(0.01);
+    expect(two[0].y).toBe(0);
+  });
+
+  it('packFrames: order kept in shelves, no overlaps, gap respected, union centre preserved', () => {
+    const fs = Array.from({ length: 9 }, (_, i) => f((i * 137) % 700, (i * 91) % 500, 100 + (i % 3) * 40, 80 + (i % 2) * 30, i === 4 ? 25 : 0));
+    const out = packFrames(fs, 20);
+    allClear(out);
+    const grow = (r: FrameRect) => { const b = rotatedBounds(r); return { x: b.x - 9.99, y: b.y - 9.99, w: b.w + 19.98, h: b.h + 19.98 }; };
+    for (let i = 0; i < out.length; i++)
+      for (let j = i + 1; j < out.length; j++) expect(boxesOverlap(grow(out[i]), grow(out[j]))).toBe(false);
+    const c0 = centre(fs), c1 = centre(out);
+    close(c0.x, c1.x, 1e-6); close(c0.y, c1.y, 1e-6);
+    expect(out[4].rotation).toBe(25);
+    // first item is top-left of the first shelf
+    const b0 = rotatedBounds(out[0]);
+    expect(out.every((o) => rotatedBounds(o).y >= b0.y - 1e-9)).toBe(true);
+    expect(out.every((o) => rotatedBounds(o).x >= b0.x - 1e-9)).toBe(true);
+  });
+
+  it('gutterMove: gap constant, clamps at GUTTER_MIN_SIZE, `only`, no-op with one side empty', () => {
+    const fs = [f(0, 0, 100, 100), f(120, 0, 100, 100), f(0, 120, 100, 100), f(120, 120, 100, 100)];
+    const r = gutterMove(fs, 'x', 110, 20, 30);
+    expect(r.applied).toBe(30);
+    expect(r.before).toEqual([0, 2]); expect(r.after).toEqual([1, 3]);
+    expect(r.frames[0].w).toBe(130); expect(r.frames[1].x).toBe(150); expect(r.frames[1].w).toBe(70);
+    expect(r.frames[1].x - (r.frames[0].x + r.frames[0].w)).toBe(20);
+    const c = gutterMove(fs, 'x', 110, 20, -500);
+    expect(c.applied).toBe(-(100 - GUTTER_MIN_SIZE));
+    expect(c.frames[0].w).toBe(GUTTER_MIN_SIZE);
+    const o = gutterMove(fs, 'y', 110, 20, 10, { only: [0, 2] });
+    expect(o.frames[0].h).toBe(110); expect(o.frames[2].y).toBe(130);
+    expect(o.frames[1]).toEqual(fs[1]); expect(o.frames[3]).toEqual(fs[3]);
+    const none = gutterMove(fs, 'x', 230, 20, 10);   // outer edge: no "after" side
+    expect(none.applied).toBe(0); expect(none.frames).toBe(fs);
   });
 });

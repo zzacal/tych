@@ -73,3 +73,51 @@ export const saveProject = (path: string, project: Project) =>
 /** Reads JSON; Rust resolves each asset (abs path, else rel), sets missing=true when not found. */
 export const loadProject = (path: string) =>
   isTauri ? invoke<Project>('load_project', { path }) : mock.loadProject(path);
+
+// ---------- Copy as PNG ----------
+/** Tauri fallback source for the 2D renderer: the 2048 px preview of each original (good enough for the clipboard). */
+async function previewBitmap(path: string): Promise<ImageBitmap> {
+  const url = await previewUrl(path, 2048);
+  try { return await createImageBitmap(await (await fetch(url)).blob()); } finally { URL.revokeObjectURL(url); }
+}
+
+/**
+ * Render `req` as PNG onto the system clipboard. Tauri: `export_collage` with toClipboard (Rust); if that fails
+ * (older backend), fall back to the webview Clipboard API with a PNG from the 2D renderer at the requested size.
+ * Browser: the mock renders and writes it. Returns the pixel size.
+ */
+export async function copyImage(req: ExportRequest): Promise<{ width: number; height: number; via: 'native' | 'webview' }> {
+  const r: ExportRequest = { ...req, format: 'png', toClipboard: true, outPath: '' };
+  if (!isTauri) { const x = await mock.exportCollage(r); return { width: x.width, height: x.height, via: 'webview' }; }
+  try {
+    const x = await invoke<ExportResult>('export_collage', { req: r });
+    return { width: x.width, height: x.height, via: 'native' };
+  } catch {
+    let size = { w: 0, h: 0 };
+    const png = mock.renderRequest(r, previewBitmap).then(c => { size = { w: c.width, h: c.height }; return mock.canvasToBlob(c); });
+    await mock.writePngToClipboard(png);
+    await png;
+    return { width: size.w, height: size.h, via: 'webview' };
+  }
+}
+
+// ---------- crash recovery ----------
+/** What autosave stores: the project, where it was last saved (if anywhere) and when this snapshot was taken (ms). */
+export interface AutosaveData { savedAt: number; projectPath: string | null; project: Project }
+
+// Rust commands 'autosave' / 'load_autosave' / 'clear_autosave' are feature-detected: the first "unknown command"
+// style failure switches to localStorage for the rest of the session.
+let nativeAutosave = isTauri;
+const isMissingCommand = (e: unknown) => /not found|unknown command|not allowed|denied/i.test(String((e as Error)?.message ?? e));
+async function viaNative<T>(cmd: string, args: Record<string, unknown>, fallback: () => T): Promise<T> {
+  if (nativeAutosave) {
+    try { return await invoke<T>(cmd, args); } catch (e) {
+      if (!isMissingCommand(e)) throw e;
+      nativeAutosave = false;
+    }
+  }
+  return fallback();
+}
+export const autosave = (data: AutosaveData) => viaNative<void>('autosave', { data }, () => mock.autosaveLocal(data));
+export const loadAutosave = () => viaNative<AutosaveData | null>('load_autosave', {}, () => mock.loadAutosaveLocal<AutosaveData>());
+export const clearAutosave = () => viaNative<void>('clear_autosave', {}, () => mock.clearAutosaveLocal());

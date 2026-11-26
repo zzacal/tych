@@ -36,6 +36,25 @@ describe('localImageAttrs', () => {
     expect(at.x).toBeLessThanOrEqual(1e-9); expect(at.y).toBeLessThanOrEqual(1e-9);
     expect(br.x).toBeGreaterThanOrEqual(500 - 1e-9); expect(br.y).toBeGreaterThanOrEqual(100 - 1e-9);
   });
+  it('contain letterboxes inside the frame (whole photo visible, centred)', () => {
+    const c = { zoom: 1, offsetX: 0.5, offsetY: 0.5 };
+    const at = localImageAttrs(500, 100, 1000, 1000, 64, 64, c, false, false, 'contain');
+    const tl = map(at, 0, 0), br = map(at, at.width, at.height);
+    close(tl.y, 0); close(br.y, 100); close(tl.x, 200); close(br.x, 300);
+    const p = photoPlacement({ x: 0, y: 0, w: 500, h: 100 }, 1000, 1000, c, 'contain');
+    close(tl.x, p.x); close(br.x, p.x + p.w);
+  });
+  it('contain honours offset (letterbox at the left) and flips', () => {
+    const c = { zoom: 1, offsetX: 0, offsetY: 0.5 };
+    const at = localImageAttrs(400, 100, 300, 300, 30, 30, c, true, false, 'contain');
+    const tl = map(at, 0, 0), br = map(at, at.width, at.height);
+    close(tl.x, 100); close(br.x, 0); close(tl.y, 0); close(br.y, 100);
+  });
+  it('defaults to cover', () => {
+    const a = localImageAttrs(300, 200, 4000, 3000, 400, 300, crop, false, false);
+    const b = localImageAttrs(300, 200, 4000, 3000, 400, 300, crop, false, false, 'cover');
+    expect(a).toEqual(b);
+  });
 });
 
 describe('shadowTrickOffset', () => {

@@ -1,4 +1,4 @@
-// Dev-only harness for src/canvas.ts (v3: infinite workspace, optional frame). Open /dev/canvas-harness.html on the Vite dev server.
+// Dev-only harness for src/canvas.ts (v4: snapping engine, groups/gutters, swap, duplicate, contain, crop ghost). Open /dev/canvas-harness.html on the Vite dev server.
 // Uses the real store + render; images are generated on a 2D canvas, asset dims are fake (10x preview).
 import { createCanvas } from '../src/canvas';
 import * as store from '../src/store';
@@ -66,6 +66,15 @@ document.getElementById('addframe')!.onclick = () => { actions.frameToContent();
 document.getElementById('editframe')!.onclick = () => actions.setEditingFrame(!getUI().editingFrame);
 document.getElementById('noframe')!.onclick = () => { actions.setEditingFrame(false); actions.setFrame(null); };
 window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && getUI().editingFrame) actions.setEditingFrame(false); });
+document.getElementById('arrange')!.onclick = () => { actions.arrange(null); };
+document.getElementById('contain')!.onclick = () => {
+  for (const id of getUI().selection) { const it = getItem(id); if (it?.kind === 'photo') actions.updateItem(id, { fit: it.fit === 'contain' ? 'cover' : 'contain' }); }
+};
+document.getElementById('lockpos')!.onclick = () => {
+  for (const id of getUI().selection) actions.updateItem(id, { lockPosition: !getItem(id)?.lockPosition });
+};
+const off = document.getElementById('off')!;
+canvas.onOffscreenChange((v) => { off.textContent = v ? '[content off-screen]' : ''; });
 document.getElementById('undo')!.onclick = () => store.undo();
 document.getElementById('clear')!.onclick = () => actions.newProject();
 

@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  __resetForTests, __setNow, actions, canRedo, canUndo, getAsset, getItem, getProject, getUI, redo, subscribe, undo,
+  __resetForTests, __setNow, __setRandom, actions, canRedo, canUndo, getAsset, getGroup, getItem, getProject, getUI, redo, subscribe, undo,
 } from './store';
+import { boxesOverlap, mulberry32 } from './arrange';
 import { ARRANGE_WIDTH, contentBounds, defaultCrop, defaultProject, rotatedBounds } from './model';
 import type { Asset, FrameRect } from './model';
 
@@ -699,7 +700,7 @@ describe('file', () => {
     const p = getProject();
     expect(p.version).toBe(3);
     expect(p.arrange).toEqual({ template: '2x2', gap: 10, margin: 20, fit: 'fill', resizeFrame: true });
-    expect(p.canvas).toEqual({ frame: null, background: '#ffffff', padding: 48 });
+    expect(p.canvas).toEqual({ frame: null, background: '#ffffff', padding: 48, backgroundImage: null });
     expect(p.items.map((i) => i.kind)).toEqual(['photo', 'photo']);
     expect(getItem('i9')!.crop).toEqual({ zoom: 2, offsetX: 0.1, offsetY: 0.5 });
     // arranged in auto rows
@@ -736,7 +737,7 @@ describe('file', () => {
     actions.loadProject(v2, '/v2.tych');
     const p = getProject();
     expect(p.version).toBe(3);
-    expect(p.canvas).toEqual({ frame: { x: 0, y: 0, w: 3000, h: 1700 }, background: '#123456', padding: 48 });
+    expect(p.canvas).toEqual({ frame: { x: 0, y: 0, w: 3000, h: 1700 }, background: '#123456', padding: 48, backgroundImage: null });
     expect(p.arrange).toEqual({ template: '3x3', gap: 8, margin: 16, fit: 'pad', resizeFrame: false });
     expect(frame('i1')).toEqual({ x: 10, y: 20, w: 400, h: 300, rotation: 5 });
     expect(getItem('i4')!.text!.content).toBe('Hi');
@@ -780,5 +781,450 @@ describe('file', () => {
     off();
     add(2);
     expect(fn).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------------------ v4
+const named = (name: string, takenAt?: string, w = 4000, h = 3000): Omit<Asset, 'id'> =>
+  ({ path: `/n/${name}`, name, width: w, height: h, ...(takenAt ? { takenAt } : {}) });
+const noOverlap = (idList: string[]) => {
+  for (let i = 0; i < idList.length; i++)
+    for (let j = i + 1; j < idList.length; j++)
+      expect(boxesOverlap(rotatedBounds(frame(idList[i])), rotatedBounds(frame(idList[j])), 1e-6)).toBe(false);
+};
+const centreOf = (idList: string[]) => {
+  const b = contentBounds(idList.map((id) => getItem(id)!))!;
+  return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+};
+const spread = (idList: string[], step = 1200) =>
+  actions.setFrames(idList.map((id, i) => ({ id, frame: { x: i * step, y: 0 } })));
+
+describe('v4 photos', () => {
+  it('swapPhotos swaps asset + adjust, keeps frames/styles, resets crops; one undo step', () => {
+    actions.addAssets([asset(1), asset(2, 3000, 4000)]);
+    actions.updateItem('i1', { crop: { zoom: 2, offsetX: 0.1 }, adjust: { brightness: 0.5 }, style: { radius: 9 } });
+    const f1 = frame('i1'), f2 = frame('i2');
+    actions.swapPhotos('i1', 'i2');
+    expect(getItem('i1')!.assetId).toBe('a2');
+    expect(getItem('i2')!.assetId).toBe('a1');
+    expect(getItem('i2')!.adjust!.brightness).toBe(0.5);
+    expect(getItem('i1')!.adjust!.brightness).toBe(0);
+    expect(getItem('i1')!.crop).toEqual(defaultCrop());
+    expect(frame('i1')).toEqual(f1); expect(frame('i2')).toEqual(f2);
+    expect(getItem('i1')!.style.radius).toBe(9);
+    undo();
+    expect(getItem('i1')!.assetId).toBe('a1');
+    expect(getItem('i1')!.crop!.zoom).toBe(2);
+    const tx = actions.addText();
+    actions.swapPhotos('i1', tx);   // non-photo → no-op
+    expect(getItem('i1')!.assetId).toBe('a1');
+  });
+
+  it('sizeFrameToPhoto keeps centre + long side, takes the photo aspect, resets crop', () => {
+    actions.addAssets([asset(1, 3000, 4000)]);
+    actions.setFrames([{ id: 'i1', frame: { x: 0, y: 0, w: 1000, h: 500 } }]);
+    actions.updateItem('i1', { crop: { zoom: 3 } });
+    actions.sizeFrameToPhoto('i1');
+    const f = frame('i1');
+    close(f.h, 1000); close(f.w, 750);
+    close(f.x + f.w / 2, 500); close(f.y + f.h / 2, 250);
+    expect(getItem('i1')!.crop).toEqual(defaultCrop());
+  });
+});
+
+describe('v4 arrange & layout groups', () => {
+  it('arrange creates a group and returns its id; same set re-uses it', () => {
+    add(1, 2, 3);
+    actions.updateItem('i1', { style: { radius: 12 } });
+    const g = actions.arrange(null)!;
+    expect(g).toBe('g1');
+    const grp = getProject().groups[0];
+    expect(grp).toMatchObject({ id: 'g1', template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', radius: 12, itemIds: ['i1', 'i2', 'i3'] });
+    expect(grp.region.w).toBe(ARRANGE_WIDTH);
+    expect(ids().map((id) => getItem(id)!.groupId)).toEqual(['g1', 'g1', 'g1']);
+    expect(actions.arrange(['i3', 'i1', 'i2'])).toBe('g1');
+    expect(getProject().groups.length).toBe(1);
+    // subset → new group; old group keeps the rest only if >= 2 remain
+    expect(actions.arrange(['i1', 'i2'])).toBe('g2');
+    expect(getProject().groups.map((x) => x.id)).toEqual(['g2']);
+    expect(getItem('i3')!.groupId).toBe(null);
+    // a single photo → no group
+    expect(actions.arrange(['i3'])).toBe(null);
+    expect(actions.arrange([])).toBe(null);
+    undo();
+    expect(getProject().groups.map((x) => x.id)).toEqual(['g2']);
+  });
+
+  it('order by name reverses when repeated; date uses takenAt with name fallback', () => {
+    actions.addAssets([named('10.jpg', '2024-01-03T00:00:00Z'), named('2.jpg'), named('1.jpg', '2024-01-01T00:00:00Z'), named('3.jpg')]);
+    const order = () => getProject().groups[0].itemIds.map((id) => getAsset(getItem(id)!.assetId!)!.name);
+    actions.arrange(null, { order: 'name' });
+    expect(order()).toEqual(['1.jpg', '2.jpg', '3.jpg', '10.jpg']);
+    actions.arrange(null, { order: 'name' });
+    expect(order()).toEqual(['10.jpg', '3.jpg', '2.jpg', '1.jpg']);
+    actions.arrange(null, { order: 'name' });
+    expect(order()).toEqual(['1.jpg', '2.jpg', '3.jpg', '10.jpg']);
+    actions.arrange(null, { order: 'date' });
+    expect(order()).toEqual(['1.jpg', '10.jpg', '2.jpg', '3.jpg']);
+    actions.arrange(null, { order: 'date' });
+    expect(order()).toEqual(['3.jpg', '2.jpg', '10.jpg', '1.jpg']);
+    // 'current' keeps the group order; frames follow it (first member top-left)
+    actions.arrange(null);
+    expect(order()).toEqual(['3.jpg', '2.jpg', '10.jpg', '1.jpg']);
+    const first = getProject().groups[0].itemIds[0];
+    expect(Math.min(...ids().map((id) => frame(id).y))).toBe(frame(first).y);
+    expect(Math.min(...ids().map((id) => frame(id).x))).toBe(frame(first).x);
+  });
+
+  it('shuffle is deterministic with an injected rand and changes the order', () => {
+    add(1, 2, 3, 4, 5);
+    actions.arrange(null);
+    __setRandom(mulberry32(7));
+    actions.arrange(null, { order: 'shuffle' });
+    const a = [...getProject().groups[0].itemIds];
+    expect(a).not.toEqual(['i1', 'i2', 'i3', 'i4', 'i5']);
+    expect([...a].sort()).toEqual(['i1', 'i2', 'i3', 'i4', 'i5']);
+    undo();
+    __setRandom(mulberry32(7));
+    actions.arrange(null, { order: 'shuffle' });
+    expect(getProject().groups[0].itemIds).toEqual(a);
+  });
+
+  it('order on a re-used group keeps the group settings; otherwise project.arrange is used', () => {
+    add(1, 2, 3);
+    const g = actions.arrange(null)!;
+    actions.setGroup(g, { gap: 80, template: 'grid-auto' });
+    actions.arrange(null, { order: 'name' });
+    expect(getGroup(g)).toMatchObject({ gap: 80, template: 'grid-auto' });
+    actions.arrange(null);
+    expect(getGroup(g)).toMatchObject({ gap: 24, template: 'auto-rows' });
+  });
+
+  it('setGroup re-runs the layout live, keeps membership/order, coalesces, applies radius', () => {
+    add(1, 2, 3, 4);
+    const g = actions.arrange(null, { order: 'name' })!;
+    actions.arrange(null, { order: 'name' });   // reversed
+    const members = [...getGroup(g)!.itemIds];
+    expect(members).toEqual(['i4', 'i3', 'i2', 'i1']);
+    const depth = () => { let n = 0; while (canUndo()) { undo(); n++; } return n; };
+    actions.setGroup(g, { gap: 40 }, true); tick(100);
+    actions.setGroup(g, { gap: 60 }, true); tick(100);
+    actions.setGroup(g, { gap: 100 }, true);
+    expect(getGroup(g)!.itemIds).toEqual(members);
+    expect(ids().every((id) => getItem(id)!.groupId === g)).toBe(true);
+    // gap between the first two members of the first row = 100
+    const [a, b] = members.map(frame);
+    if (Math.abs(a.y - b.y) < 1e-6) close(b.x - (a.x + a.w), 100);
+    actions.setGroup(g, { radius: 30 });
+    expect(ids().every((id) => getItem(id)!.style.radius === 30)).toBe(true);
+    expect(getGroup(g)!.radius).toBe(30);
+    actions.setGroup(g, { template: '1x2' });   // only 2 cells: the rest keep frames and membership
+    expect(getGroup(g)!.itemIds).toEqual(members);
+    expect(getUI().message).toBe("2 photos didn't fit this grid — they were left where they were");
+    actions.setGroup(g, { margin: 0, template: '2x2' });
+    expect(Math.min(...ids().map((id) => frame(id).x))).toBe(getGroup(g)!.region.x);
+    // undo steps: add, arrange, arrange, setGroup(gap ×3 coalesced), radius, template, margin
+    expect(depth()).toBe(7);
+  });
+
+  it('setGroup lays a frame group out into the frame', () => {
+    add(1, 2, 3, 4);
+    actions.setFrame({ x: 100, y: 100, w: 2000, h: 1000 });
+    actions.setArrange({ template: '2x2', resizeFrame: false });
+    const g = actions.arrange(null)!;
+    actions.setGroup(g, { margin: 0, gap: 0 });
+    close(frame('i1').x, 100); close(frame('i4').x + frame('i4').w, 2100);
+    close(frame('i4').y + frame('i4').h, 1100);
+  });
+
+  it('manual frame changes detach members; < 2 members dissolves; style edits do not detach', () => {
+    add(1, 2, 3);
+    const g = actions.arrange(null)!;
+    actions.updateItem('i1', { style: { opacity: 0.5 }, crop: { zoom: 2 } });
+    expect(getItem('i1')!.groupId).toBe(g);
+    actions.setFrames([{ id: 'i1', frame: { x: frame('i1').x } }]);   // unchanged frame → stays
+    expect(getItem('i1')!.groupId).toBe(g);
+    actions.setFrames([{ id: 'i1', frame: { x: 5000 } }]);
+    expect(getItem('i1')!.groupId).toBe(null);
+    expect(getGroup(g)!.itemIds).toEqual(['i2', 'i3']);
+    actions.updateItem('i2', { frame: { rotation: 5 } });
+    expect(getProject().groups).toEqual([]);
+    expect(ids().map((id) => getItem(id)!.groupId)).toEqual([null, null, null]);
+    undo();
+    expect(getGroup(g)!.itemIds).toEqual(['i2', 'i3']);
+    undo();
+    expect(getGroup(g)!.itemIds).toEqual(['i1', 'i2', 'i3']);
+    // align / nudgeResize / straighten also detach
+    actions.nudgeResize(['i3'], 10, 0);
+    expect(getItem('i3')!.groupId).toBe(null);
+  });
+
+  it('remove() and removeAsset() clean groups; duplicates are not members; ungroup keeps frames', () => {
+    add(1, 2, 3);
+    const g = actions.arrange(null)!;
+    const [c] = actions.duplicate(['i1']);
+    expect(getItem(c)!.groupId).toBe(null);
+    actions.remove(['i2']);
+    expect(getGroup(g)!.itemIds).toEqual(['i1', 'i3']);
+    actions.removeAsset('a3');
+    expect(getProject().groups).toEqual([]);
+    expect(getItem('i1')!.groupId).toBe(null);
+    undo(); undo();
+    const fs = ids().map(frame);
+    actions.ungroup(g);
+    expect(getProject().groups).toEqual([]);
+    expect(ids().map(frame)).toEqual(fs);
+    expect(ids().every((id) => getItem(id)!.groupId === null)).toBe(true);
+    undo();
+    expect(getGroup(g)!.itemIds.length).toBe(3);
+  });
+
+  it('moveGutter keeps the gap, clamps at 40, stays grouped, coalesces into one undo', () => {
+    add(1, 2);
+    actions.setArrange({ template: '1x2' });
+    const g = actions.arrange(null)!;
+    const gap = getGroup(g)!.gap;
+    const L0 = frame('i1'), R0 = frame('i2');
+    const at = L0.x + L0.w + gap / 2;
+    const before = canUndo();
+    expect(actions.moveGutter(g, { axis: 'x', at }, 100, { onlyNeighbours: false }, true)).toBe(100);
+    tick(50);
+    expect(actions.moveGutter(g, { axis: 'x', at: at + 100 }, 50, { onlyNeighbours: false }, true)).toBe(50);
+    const L = frame('i1'), R = frame('i2');
+    close(L.w, L0.w + 150); close(R.x, R0.x + 150); close(R.w, R0.w - 150);
+    close(R.x - (L.x + L.w), gap);
+    close(R.x + R.w, R0.x + R0.w);
+    expect(getItem('i1')!.groupId).toBe(g);
+    // clamp
+    const applied = actions.moveGutter(g, { axis: 'x', at: at + 150 }, 1e6, { onlyNeighbours: false });
+    close(frame('i2').w, 40);
+    close(applied, R0.w - 150 - 40);
+    close(frame('i2').x - (frame('i1').x + frame('i1').w), gap);
+    // wrong position → no-op
+    expect(actions.moveGutter(g, { axis: 'x', at: -99999 }, 10, { onlyNeighbours: false })).toBe(0);
+    undo(); undo();
+    expect(frame('i1')).toEqual(L0);
+    expect(canUndo()).toBe(before);
+  });
+
+  it('moveGutter onlyNeighbours limits the move to the two given members', () => {
+    add(1, 2, 3, 4);
+    actions.setArrange({ template: '2x2' });
+    const g = actions.arrange(null)!;   // i1 i2 / i3 i4
+    const gap = getGroup(g)!.gap;
+    const f = ids().map(frame);
+    const at = f[0].x + f[0].w + gap / 2;
+    actions.moveGutter(g, { axis: 'x', at, ids: ['i2', 'i1'] }, 80, { onlyNeighbours: true });
+    close(frame('i1').w, f[0].w + 80); close(frame('i2').x, f[1].x + 80);
+    expect(frame('i3')).toEqual(f[2]); expect(frame('i4')).toEqual(f[3]);
+    actions.moveGutter(g, { axis: 'x', at, ids: ['i3', 'i4'] }, 30, { onlyNeighbours: false });   // ids ignored → all
+    close(frame('i3').w, f[2].w + 30); close(frame('i4').x, f[3].x + 30);
+    // horizontal gutter
+    const atY = f[0].y + f[0].h + gap / 2;
+    actions.moveGutter(g, { axis: 'y', at: atY }, -50, { onlyNeighbours: false });
+    close(frame('i1').h, f[0].h - 50); close(frame('i3').y, f[2].y - 50); close(frame('i3').h, f[2].h + 50);
+    close(frame('i3').y - (frame('i1').y + frame('i1').h), gap);
+  });
+
+  it('pile is deterministic with a seeded rand; keeps sizes; ±8°; one undo step', () => {
+    add(1, 2, 3, 4, 5);
+    const start = ids().map(frame);
+    const c0 = centreOf(ids());
+    actions.pile(null, mulberry32(42));
+    const a = ids().map(frame);
+    undo();
+    expect(ids().map(frame)).toEqual(start);
+    __setRandom(mulberry32(42));
+    actions.pile(null);
+    expect(ids().map(frame)).toEqual(a);
+    a.forEach((f, i) => { close(f.w, start[i].w); close(f.h, start[i].h); expect(Math.abs(f.rotation)).toBeLessThanOrEqual(8); });
+    expect(a.some((f) => f.rotation !== 0)).toBe(true);
+    const c1 = centreOf(ids());
+    expect(Math.hypot(c1.x - c0.x, c1.y - c0.y)).toBeLessThan(300);
+    // neighbours overlap
+    expect(boxesOverlap(rotatedBounds(a[0]), rotatedBounds(a[1]))).toBe(true);
+  });
+
+  it('straighten sets rotation 0 about the centre', () => {
+    add(1, 2);
+    actions.setFrames([{ id: 'i1', frame: { rotation: 20 } }, { id: 'i2', frame: { rotation: -5 } }]);
+    const f1 = frame('i1');
+    actions.straighten(null);
+    expect(frame('i1')).toEqual({ ...f1, rotation: 0 });
+    expect(frame('i2').rotation).toBe(0);
+    const before = canUndo();
+    actions.straighten(null);   // nothing to do → no entry
+    expect(canUndo()).toBe(before);
+  });
+
+  it('spreadEvenly removes overlaps, keeps rotation and size', () => {
+    add(1, 2, 3, 4, 5);
+    actions.setFrames(ids().map((id, i) => ({ id, frame: { x: i * 50, y: i * 30, rotation: i * 7 } })));
+    const before = ids().map(frame);
+    actions.spreadEvenly(null);
+    noOverlap(ids());
+    ids().forEach((id, i) => { expect(frame(id).rotation).toBe(before[i].rotation); close(frame(id).w, before[i].w); });
+  });
+
+  it('pack keeps the union centre and leaves no overlaps (gap = arrange.gap)', () => {
+    add(1, 2, 3, 4, 5, 6);
+    actions.addAssets([asset(7, 1000, 3000)], { x: 400, y: 300 });
+    actions.setFrames(ids().map((id, i) => ({ id, frame: { x: (i % 3) * 300, y: Math.floor(i / 3) * 250, rotation: i === 2 ? 30 : 0 } })));
+    const c0 = centreOf(ids());
+    actions.pack(null);
+    const c1 = centreOf(ids());
+    expect(Math.abs(c1.x - c0.x)).toBeLessThan(3);
+    expect(Math.abs(c1.y - c0.y)).toBeLessThan(3);
+    noOverlap(ids());
+    expect(frame('i3').rotation).toBe(30);
+  });
+
+  it('normalize height from first / area from average keeps centres and aspects', () => {
+    actions.addAssets([asset(1), asset(2, 3000, 4000), asset(3, 1000, 1000)]);
+    spread(ids(), 2000);
+    const c = ids().map((id) => ({ x: frame(id).x + frame(id).w / 2, y: frame(id).y + frame(id).h / 2, a: frame(id).w / frame(id).h }));
+    actions.normalize(['i2', 'i1', 'i3'], 'height', 'first');
+    const h2 = frame('i2').h;
+    ids().forEach((id, i) => {
+      close(frame(id).h, h2);
+      close(frame(id).x + frame(id).w / 2, c[i].x); close(frame(id).y + frame(id).h / 2, c[i].y);
+      close(frame(id).w / frame(id).h, c[i].a);
+    });
+    const areas = ids().map((id) => frame(id).w * frame(id).h);
+    const avg = areas.reduce((s, v) => s + v, 0) / 3;
+    actions.normalize(ids(), 'area', 'average');
+    ids().forEach((id) => close(frame(id).w * frame(id).h, avg, 1e-3));
+    actions.normalize(ids(), 'width', 'average');
+    ids().forEach((id) => close(frame(id).w, frame('i1').w));
+  });
+});
+
+describe('v4 frame / duplicate / nudge / lockPosition', () => {
+  it('frameSelection: single photo → 0 padding, else canvas.padding; toggles off when editing the frame', () => {
+    add(1, 2);
+    spread(ids());
+    actions.frameSelection(['i1']);
+    const f1 = frame('i1');
+    expect(getProject().canvas.frame).toEqual({ x: f1.x, y: f1.y, w: f1.w, h: f1.h });
+    actions.frameSelection(['i1', 'i2']);
+    const b = contentBounds(['i1', 'i2'].map((id) => getItem(id)!))!, pad = getProject().canvas.padding;
+    expect(getProject().canvas.frame).toEqual({ x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad });
+    const tx = actions.addText();
+    actions.frameSelection([tx]);   // single non-photo → padding
+    close(getProject().canvas.frame!.w, frame(tx).w + 2 * pad);
+    actions.frameSelection([]);     // not editing → no-op
+    expect(getProject().canvas.frame).not.toBe(null);
+    actions.setEditingFrame(true);
+    actions.frameSelection([]);
+    expect(getProject().canvas.frame).toBe(null);
+    expect(getUI().editingFrame).toBe(false);
+    undo();
+    expect(getProject().canvas.frame).not.toBe(null);
+  });
+
+  it('fitFrameAxis fits one axis and keeps the other', () => {
+    add(1, 2);
+    spread(ids());
+    const F = { x: -500, y: -400, w: 100, h: 100 };
+    actions.setFrame(F);
+    const b = contentBounds(getProject().items)!, pad = getProject().canvas.padding;
+    actions.fitFrameAxis('x');
+    expect(getProject().canvas.frame).toEqual({ x: b.x - pad, w: b.w + 2 * pad, y: F.y, h: F.h });
+    actions.fitFrameAxis('y');
+    expect(getProject().canvas.frame).toEqual({ x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad });
+    actions.remove(['i2']);
+    actions.setFrame(F);
+    actions.fitFrameAxis('both');   // single photo → 0 padding
+    const f1 = frame('i1');
+    expect(getProject().canvas.frame).toEqual({ x: f1.x, y: f1.y, w: f1.w, h: f1.h });
+    actions.setFrame(null);
+    actions.fitFrameAxis('both');
+    expect(getProject().canvas.frame).toBe(null);
+  });
+
+  it('duplicateRepeat repeats an Alt-drag delta (offset + rotation); after duplicate() it repeats +60,+60', () => {
+    add(1);
+    const f0 = frame('i1');
+    // Alt-drag: canvas makes a copy (here via duplicate), moves it, then records the delta
+    const [c1] = actions.duplicate(['i1']);
+    actions.setFrames([{ id: c1, frame: { x: f0.x + 300, y: f0.y - 20, rotation: 15 } }]);
+    actions.recordDuplicateDelta(['i1'], [c1]);
+    const [c2] = actions.duplicateRepeat();
+    expect(frame(c2)).toEqual({ ...f0, x: f0.x + 600, y: f0.y - 40, rotation: 30 });
+    expect(getUI().selection).toEqual([c2]);
+    const [c3] = actions.duplicateRepeat();
+    expect(frame(c3)).toEqual({ ...f0, x: f0.x + 900, y: f0.y - 60, rotation: 45 });
+    expect(ids()).toEqual(['i1', c1, c2, c3]);
+    undo();
+    expect(getItem(c3)).toBeUndefined();
+    // a plain duplicate resets the delta to +60,+60
+    actions.select(['i1']);
+    const [d1] = actions.duplicate(['i1']);
+    const [d2] = actions.duplicateRepeat();
+    expect(frame(d2)).toEqual({ ...frame(d1), x: frame(d1).x + 60, y: frame(d1).y + 60 });
+    // nothing remembered (fresh project) → +60 on the selection
+    actions.newProject();
+    add(9);
+    actions.select([ids()[0]]);
+    const [e] = actions.duplicateRepeat();
+    expect(frame(e).x).toBe(frame(ids()[0]).x + 60);
+  });
+
+  it('nudgeResize keeps the top-left, clamps, coalesces', () => {
+    add(1);
+    const f = frame('i1');
+    actions.nudgeResize(['i1'], 10, 0, true); tick(10);
+    actions.nudgeResize(['i1'], 10, -5, true);
+    expect(frame('i1')).toEqual({ ...f, w: f.w + 20, h: f.h - 5 });
+    undo();
+    expect(frame('i1')).toEqual(f);
+    actions.nudgeResize(['i1'], -1e6, -1e6);
+    expect(frame('i1').w).toBe(20); expect(frame('i1').h).toBe(20);
+  });
+
+  it('lockPosition items are skipped by geometry actions but stay editable and selectable', () => {
+    add(1, 2, 3);
+    actions.updateItem('i2', { lockPosition: true });
+    const f2 = frame('i2');
+    actions.setFrames([{ id: 'i2', frame: { x: 999 } }, { id: 'i1', frame: { x: 5 } }]);
+    expect(frame('i2')).toEqual(f2);
+    expect(frame('i1').x).toBe(5);
+    actions.updateItem('i2', { frame: { x: 1 }, style: { opacity: 0.3 }, crop: { zoom: 2 } });
+    expect(frame('i2')).toEqual(f2);
+    expect(getItem('i2')!.style.opacity).toBe(0.3);
+    expect(getItem('i2')!.crop!.zoom).toBe(2);
+    const n = (() => { let k = 0; while (canUndo()) { undo(); k++; } return k; })();
+    for (let i = 0; i < n; i++) redo();
+    actions.align(['i1', 'i2', 'i3'], 'left');
+    actions.nudgeResize(['i2'], 50, 50);
+    actions.pile(null, mulberry32(1));
+    actions.straighten(null); actions.spreadEvenly(null); actions.pack(null);
+    actions.normalize(['i1', 'i2'], 'height', 'first');
+    actions.sizeFrameToPhoto('i2');
+    actions.setFrame({ x: 0, y: 0, w: 100, h: 100 });
+    actions.fillFrame('i2');
+    expect(frame('i2')).toEqual(f2);
+    const g = actions.arrange(null)!;
+    expect(getGroup(g)!.itemIds).toEqual(['i1', 'i3']);
+    expect(frame('i2')).toEqual(f2);
+    actions.selectAll();
+    expect(getUI().selection).toContain('i2');
+    // unlocking in the same patch applies the frame
+    actions.updateItem('i2', { lockPosition: false, frame: { x: 7 } });
+    expect(frame('i2').x).toBe(7);
+  });
+
+  it('loadProject keeps groups and drops invalid ones; group ids continue', () => {
+    add(1, 2, 3);
+    actions.arrange(null);
+    const saved = structuredClone(getProject()) as ReturnType<typeof getProject>;
+    actions.loadProject(saved, '/g.tych');
+    expect(getProject()).toEqual(saved);
+    expect(actions.arrange(['i1', 'i2'])).toBe('g2');
+    const bad = structuredClone(saved) as { groups: { itemIds: string[] }[] };
+    bad.groups[0].itemIds = ['i1'];
+    actions.loadProject(bad, '/b.tych');
+    expect(getProject().groups).toEqual([]);
+    expect(getItem('i2')!.groupId).toBe(null);
   });
 });

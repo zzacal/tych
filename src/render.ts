@@ -13,7 +13,7 @@
 //     Text 'text'                     Konva shadow on the glyphs
 import Konva from 'konva';
 import { applyAdjustPixel, photoPlacement } from './model';
-import type { Adjust, Asset, Crop, FrameRect, Item, Shadow } from './model';
+import type { Adjust, Asset, Crop, FrameRect, Item, PhotoFit, Shadow } from './model';
 
 export interface RenderCtx {
   getImage(assetId: string): HTMLImageElement | undefined;
@@ -42,13 +42,15 @@ export function needsFilter(a?: Adjust): boolean {
 
 /**
  * Konva.Image attrs placing an image of natural size natW×natH so the whole (possibly flipped) photo covers
- * photoPlacement() in the frame's local space (frame at 0,0,w,h). Sizes come from the asset (export uses those);
+ * photoPlacement() in the frame's local space (frame at 0,0,w,h). fit 'contain' letterboxes (the frame area outside
+ * the photo stays empty/transparent). Sizes come from the asset (export uses those);
  * natW/natH only set the scale so the node draws the preview at the right size and caches at native resolution.
  */
 export function localImageAttrs(
   w: number, h: number, srcW: number, srcH: number, natW: number, natH: number, crop: Crop, flipX: boolean, flipY: boolean,
+  fit: PhotoFit = 'cover',
 ) {
-  const p = photoPlacement({ x: 0, y: 0, w, h }, srcW, srcH, crop);
+  const p = photoPlacement({ x: 0, y: 0, w, h }, srcW, srcH, crop, fit);
   const sx = p.w / natW, sy = p.h / natH;
   return {
     x: flipX ? p.x + p.w : p.x,
@@ -331,6 +333,7 @@ export function updateItemNode(group: Konva.Group, item: Item, ctx: RenderCtx): 
   const miss = content.findOne<Konva.Rect>('.missing')!;
   const label = content.findOne<Konva.Text>('.missingLabel')!;
 
+  // contain: the letterbox area stays transparent once the image is loaded (placeholder only while loading)
   ph.setAttrs({ x: 0, y: 0, width: w, height: h, visible: !loaded });
   if (missing) {
     const sw = Math.max(2, Math.min(w, h) * 0.012);
@@ -347,7 +350,7 @@ export function updateItemNode(group: Konva.Group, item: Item, ctx: RenderCtx): 
   const adj = item.adjust;
   const crop = item.crop ?? { zoom: 1, offsetX: 0.5, offsetY: 0.5 };
   const srcW = asset!.width > 0 ? asset!.width : img.naturalWidth, srcH = asset!.height > 0 ? asset!.height : img.naturalHeight;
-  imgNode.setAttrs({ image: imgNode.image() ?? img, visible: true, ...localImageAttrs(w, h, srcW, srcH, img.naturalWidth, img.naturalHeight, crop, !!adj?.flipX, !!adj?.flipY) });
+  imgNode.setAttrs({ image: imgNode.image() ?? img, visible: true, ...localImageAttrs(w, h, srcW, srcH, img.naturalWidth, img.naturalHeight, crop, !!adj?.flipX, !!adj?.flipY, item.fit ?? 'cover') });
 
   // pixel adjustments: cache the image node at its natural resolution (local scale-independent → no re-cache on resize)
   const prev = imgState.get(imgNode) ?? { img: null, key: '' };

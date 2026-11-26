@@ -1,10 +1,49 @@
-// Application state, actions and undo/redo (v3: infinite workspace, optional frame). Module-level singleton, no DOM.
-import { arrangeFrames, defaultPhotoFrame } from './arrange';
+// Application state, actions and undo/redo (v4: infinite workspace, optional frame, live layout groups).
+// Module-level singleton, no DOM.
+//
+// v4 notes (decisions the contract left to the store):
+// - Geometry actions (setFrames, updateItem.frame, align, distribute, fillFrame, arrange, pile, straighten,
+//   spreadEvenly, pack, normalize, nudgeResize, sizeFrameToPhoto, setGroup/moveGutter frame writes) skip items with
+//   `lockPosition` (they stay selectable; style/crop/text/fit/lock edits still apply).
+// - Group invariants are enforced after every undoable commit: a member whose frame changed through any action other
+//   than arrange/setGroup/moveGutter is detached (groupId = null); dangling ids are dropped; groups with < 2 members
+//   are dissolved (remaining member's groupId cleared). So remove()/removeAsset() clean groups too.
+// - arrange(ids, { template?, order? }) → group id (null when < 2 photos were placed). If the chosen photos are
+//   exactly the members of an existing group, that group is re-used (same id, same region origin/width). Settings:
+//   project.arrange (+ opts.template) — except a re-used group with `order` given and no `template`, which keeps the
+//   group's own template/gap/margin/fit (Inspector "order" buttons). The group's radius = re-used group's radius, else
+//   the first member's style.radius (arrange itself never rewrites style.radius; setGroup({radius}) does).
+//   Order: 'current' = re-used group's order, else z-order; 'name' = asset name (numeric collation); 'date' =
+//   asset.takenAt (dated first, then by name); 'shuffle' = random permutation (differs from the current order when
+//   possible). Re-running 'name'/'date' on the same set right after the same order reverses it (memory per id-set,
+//   not undoable).
+// - setGroup re-runs the layout over the members in group order; members a grid template cannot hold keep their
+//   frames AND stay members. A group whose region matches the frame's x/y/w is laid out into the frame (resizeFrame
+//   honoured), otherwise at region x/y with region w and natural height.
+// - moveGutter(groupId, edge: { axis: 'x' | 'y'; at: number; ids?: string[] }, delta, opts = { onlyNeighbours:
+//   false }, coalesce?) → applied delta (number). axis 'x' = a vertical gutter line x = at (centre of the gap) moved
+//   horizontally; 'y' = horizontal gutter line y = at moved vertically. Members (not lockPosition/hidden) whose
+//   right/bottom edge ≈ at − gap/2 (±0.5) grow by delta, members whose left/top edge ≈ at + gap/2 move by delta and
+//   shrink by delta (gap constant). onlyNeighbours + edge.ids (the two members either side, any order) limits the move
+//   to those. delta is clamped so affected members keep >= 40 on that axis; photos stay 'cover' (crop covers by
+//   definition). The caller should add the returned delta to `at` for the next incremental call of the same drag.
+//   Coalesce key (true) ignores `at` so a drag is one undo step.
+// - pile/straighten/spreadEvenly/pack do NOT create groups (a group re-run needs a template); they detach members.
+//   null ids = every visible, unlocked, non-lockPosition photo (pile, pack) / item of any kind (straighten, spread).
+// - duplicate() records a +60,+60 / 0° delta; recordDuplicateDelta(from, to) records to[0] − from[0] (centre offset
+//   and rotation). duplicateRepeat() duplicates the current selection (or the last copies when nothing is selected)
+//   with that delta, copies directly above their originals, and selects them. Falls back to +60,+60.
+// - frameSelection(ids): ids = [] while editingFrame → removes the frame and leaves frame editing (toggle off).
+import {
+  arrangeFrames, defaultPhotoFrame, gutterMove, packFrames, pileFrames, spreadFrames,
+} from './arrange';
 import {
   ARRANGE_WIDTH, contentBounds, defaultAdjust, defaultCrop, defaultProject, defaultShape, defaultStyle, defaultText, normalizeProject,
   rotatedBounds,
 } from './model';
-import type { AlignOp, Asset, CanvasFrame, FrameRect, Item, ItemPatch, Project, Template, ZOp } from './model';
+import type {
+  AlignOp, Asset, CanvasFrame, FitMode, FrameRect, Item, ItemPatch, LayoutGroup, Project, Template, ZOp,
+} from './model';
 
 export interface UIState {
   selection: string[];          // item ids, in selection order
@@ -18,6 +57,11 @@ export interface UIState {
 
 /** true = key derived from (action, ids, patched key paths); string = explicit key. */
 export type Coalesce = boolean | string;
+
+export type ArrangeOrder = 'current' | 'name' | 'date' | 'shuffle';
+export interface ArrangeActionOpts { template?: Template; order?: ArrangeOrder }
+export type GroupPatch = Partial<Pick<LayoutGroup, 'template' | 'gap' | 'margin' | 'radius' | 'fit'>>;
+export interface GutterEdge { axis: 'x' | 'y'; at: number; ids?: string[] }
 
 const UNDO_CAP = 200;
 /** Consecutive coalescible edits with the same key within this (sliding) window merge into one undo entry. */
@@ -36,18 +80,27 @@ let redoStack: Project[] = [];
 let lastEdit: { key: string; t: number } | null = null;
 let nextAssetId = 1;
 let nextItemId = 1;
+let nextGroupId = 1;
 let clipboard: Item[] = [];
 let pasteCount = 0;
+/** Last order used by arrange per (sorted) id set → reverse-on-repeat. Not undoable. */
+let lastOrder = new Map<string, { order: ArrangeOrder; desc: boolean }>();
+/** Last duplicate delta (centre offset + rotation) and the copies it produced. Not undoable. */
+let lastDup: { ids: string[]; dx: number; dy: number; drot: number } | null = null;
 const listeners = new Set<() => void>();
 
 let now: () => number = () => Date.now();
 /** Test hook: inject a clock (pass undefined to restore Date.now). */
 export function __setNow(fn?: () => number): void { now = fn ?? (() => Date.now()); }
+let rand: () => number = Math.random;
+/** Test hook: inject the random source used by shuffle / pile (pass undefined to restore Math.random). */
+export function __setRandom(fn?: () => number): void { rand = fn ?? Math.random; }
 
 export function getProject(): Readonly<Project> { return project; }
 export function getUI(): Readonly<UIState> { return ui; }
 export function getItem(id: string): Readonly<Item> | undefined { return project.items.find((it) => it.id === id); }
 export function getAsset(id: string): Readonly<Asset> | undefined { return project.assets.find((a) => a.id === id); }
+export function getGroup(id: string): Readonly<LayoutGroup> | undefined { return project.groups.find((g) => g.id === id); }
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn);
   return () => { listeners.delete(fn); };
@@ -92,15 +145,46 @@ export function redo(): void {
   emit();
 }
 
+const sameFrame = (a: FrameRect, b: FrameRect) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h && a.rotation === b.rotation;
+
+/** Group members whose frame changed (vs `before`) are detached. */
+function detachChanged(before: Project, next: Project): void {
+  const old = new Map(before.items.map((it) => [it.id, it]));
+  for (const it of next.items) {
+    if (it.groupId === null) continue;
+    const b = old.get(it.id);
+    if (!b || !sameFrame(b.frame, it.frame)) it.groupId = null;
+  }
+}
+
+/** Enforce group invariants: members exist and point back, no dangling groupIds, groups have >= 2 members. */
+function cleanGroups(p: Project): void {
+  const byId = new Map(p.items.map((it) => [it.id, it]));
+  const keep = new Map<string, LayoutGroup>();
+  for (const g of p.groups) {
+    if (keep.has(g.id)) continue;
+    g.itemIds = [...new Set(g.itemIds)].filter((id) => byId.get(id)?.groupId === g.id);
+    if (g.itemIds.length >= 2) keep.set(g.id, g);
+    else for (const id of g.itemIds) byId.get(id)!.groupId = null;
+  }
+  p.groups = [...keep.values()];
+  for (const it of p.items) {
+    if (it.groupId !== null && !keep.get(it.groupId)?.itemIds.includes(it.id)) it.groupId = null;
+  }
+}
+
 /**
  * Run an undoable mutation on a fresh clone of the project. Return `false` from `mutate` to abort (no-op).
  * With `coalesceKey`, a call following another with the same key within COALESCE_MS (sliding; no other undoable
  * change / undo / redo in between) amends the previous undo entry. `uiPatch` (evaluated after `mutate`) updates the UI.
+ * Unless `layout` (arrange / setGroup / moveGutter), group members whose frame changed are detached.
  */
-function commit(mutate: (p: Project) => boolean | void, coalesceKey?: string, uiPatch?: () => Partial<UIState>): boolean {
+function commit(mutate: (p: Project) => boolean | void, coalesceKey?: string, uiPatch?: () => Partial<UIState>, layout = false): boolean {
   const before = project;
   const next = structuredClone(project) as Project;
   if (mutate(next) === false) return false;
+  if (!layout) detachChanged(before, next);
+  cleanGroups(next);
   const t = now();
   const merge = coalesceKey !== undefined && !!lastEdit && lastEdit.key === coalesceKey
     && t - lastEdit.t < COALESCE_MS && undoStack.length > 0;
@@ -140,6 +224,7 @@ function idNum(id: unknown, prefix: string): number {
 }
 const newItemId = () => `i${nextItemId++}`;
 const newAssetId = () => `a${nextAssetId++}`;
+const newGroupId = () => `g${nextGroupId++}`;
 
 /** Rect used when there is neither a frame nor content (first view / setFrameAspect on an empty collage). */
 const EMPTY_RECT: CanvasFrame = { x: 0, y: 0, w: ARRANGE_WIDTH, h: 2250 };
@@ -148,11 +233,13 @@ const defaultCenter = (p: Project) => {
   const r = p.canvas.frame ?? EMPTY_RECT;
   return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
 };
-/** Visible content bounds + padding (the unconstrained export region), or null without content. */
-function contentRegion(p: Project): CanvasFrame | null {
+/** Padding around `items` for frame fitting: 0 when the content is a single photo, else canvas.padding. */
+const fitPadding = (p: Project, items: Item[]) => (items.length === 1 && items[0].kind === 'photo' ? 0 : p.canvas.padding);
+/** Visible content bounds + padding (with single0: a single photo → 0), or null without content. */
+function contentRegion(p: Project, single0 = false): CanvasFrame | null {
   const b = contentBounds(p.items);
   if (!b) return null;
-  const pad = p.canvas.padding;
+  const pad = single0 ? fitPadding(p, p.items.filter((it) => !it.hidden && it.frame.w > 0 && it.frame.h > 0)) : p.canvas.padding;
   return { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad };
 }
 const clampCanvasFrame = (f: CanvasFrame): CanvasFrame =>
@@ -162,13 +249,16 @@ const assetAspect = (p: Project, assetId: string | undefined) => {
   return a && a.width > 0 && a.height > 0 ? a.width / a.height : 4 / 3;
 };
 const isFree = (it: Item) => !it.locked && !it.hidden;
+/** Eligible for geometry actions: visible, unlocked and not position-locked. */
+const canMove = (it: Item) => isFree(it) && !it.lockPosition;
 const clampFrame = (f: FrameRect): FrameRect => ({ ...f, w: Math.max(MIN_SIZE, f.w), h: Math.max(MIN_SIZE, f.h) });
 const selectOnly = (ids: string[]) => (): Partial<UIState> => ({ selection: [...ids], cropItem: null, editingText: null });
+const findItem = (p: Project, id: string) => p.items.find((x) => x.id === id);
 
 function photoItem(assetId: string, frame: FrameRect): Item {
   return {
-    id: newItemId(), kind: 'photo', frame, style: defaultStyle(), locked: false, hidden: false,
-    assetId, crop: defaultCrop(), adjust: defaultAdjust(),
+    id: newItemId(), kind: 'photo', frame, style: defaultStyle(), locked: false, lockPosition: false, groupId: null, hidden: false,
+    assetId, crop: defaultCrop(), fit: 'cover', adjust: defaultAdjust(),
   };
 }
 function centredFrame(p: Project, w: number, h: number, at?: { x: number; y: number }): FrameRect {
@@ -181,6 +271,15 @@ function inZOrder(p: Project, ids: string[], pred: (it: Item) => boolean = () =>
   const set = new Set(ids);
   return p.items.filter((it) => set.has(it.id) && pred(it));
 }
+/** Items with the given ids in the given order (deduped), filtered. */
+function inIdOrder(p: Project, ids: string[], pred: (it: Item) => boolean = () => true): Item[] {
+  return [...new Set(ids)].map((id) => findItem(p, id)).filter((it): it is Item => !!it && pred(it));
+}
+/** ids | null → targets in z-order; null = every item passing `pred` and `nullPred`. */
+function targetsOf(p: Project, ids: string[] | null, pred: (it: Item) => boolean, nullPred: (it: Item) => boolean = () => true): Item[] {
+  return ids === null ? p.items.filter((it) => pred(it) && nullPred(it)) : inZOrder(p, ids, pred);
+}
+const isPhoto = (it: Item) => it.kind === 'photo';
 
 function unionBounds(items: Item[]) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -191,31 +290,96 @@ function unionBounds(items: Item[]) {
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
+interface LayoutSettings { template: Template; gap: number; margin: number; fit: FitMode }
+/** Lay out into the canvas frame, or freestanding at x/y with width w (natural height). */
+type LayoutTarget = { frame: true } | { frame: false; x: number; y: number; w: number };
+
 /**
- * Arrange `items` (mutable, inside `p`) with the project's settings (optionally another template). Returns #not placed.
+ * Lay out `items` (mutable, inside `p`; frames written unless lockPosition) in order. Returns #placed (the first
+ * `placed` items got frames) and the region used. Into the frame: resizeFrame → the frame height follows.
+ */
+function layoutInto(p: Project, items: Item[], s: LayoutSettings, target: LayoutTarget): { placed: number; region: LayoutGroup['region'] } {
+  const aspects = items.map((it) => assetAspect(p, it.assetId));
+  const f = p.canvas.frame;
+  const opts = { template: s.template, gap: s.gap, margin: s.margin, fit: s.fit };
+  const write = (frames: FrameRect[], placed: number) => {
+    for (let i = 0; i < placed; i++) if (!items[i].lockPosition) items[i].frame = frames[i];
+  };
+  if (target.frame && f) {
+    const resizeFrame = p.arrange.resizeFrame;
+    const res = arrangeFrames(aspects, { x: f.x, y: f.y, width: f.w, height: f.h }, { ...opts, resizeFrame });
+    write(res.frames, res.placed);
+    if (resizeFrame) p.canvas.frame = clampCanvasFrame({ ...f, h: res.height });
+    const nf = p.canvas.frame!;
+    return { placed: res.placed, region: { x: nf.x, y: nf.y, w: nf.w, h: nf.h } };
+  }
+  const t = target.frame ? { x: 0, y: 0, w: ARRANGE_WIDTH } : target;
+  const res = arrangeFrames(aspects, { x: t.x, y: t.y, width: t.w, height: EMPTY_RECT.h }, { ...opts, resizeFrame: true });
+  write(res.frames, res.placed);
+  return { placed: res.placed, region: { x: t.x, y: t.y, w: t.w, h: res.height } };
+}
+
+/**
+ * Arrange `items` with the project's settings (optionally another template). Returns #not placed.
  * With a frame: arranged into it (resizeFrame → frame height follows, x/y/w kept).
  * Without: width ARRANGE_WIDTH at `origin` (default: top-left of the items' current content bounds, else 0,0),
  * natural height; never creates a frame.
  */
 function arrangeInto(p: Project, items: Item[], template: Template = p.arrange.template, origin?: { x: number; y: number }): number {
   if (!items.length) return 0;
-  const { gap, margin, fit, resizeFrame } = p.arrange;
-  const aspects = items.map((it) => assetAspect(p, it.assetId));
-  const f = p.canvas.frame;
-  if (f) {
-    const res = arrangeFrames(aspects, { x: f.x, y: f.y, width: f.w, height: f.h }, { template, gap, margin, fit, resizeFrame });
-    for (let i = 0; i < res.placed; i++) items[i].frame = res.frames[i];
-    if (resizeFrame) p.canvas.frame = clampCanvasFrame({ ...f, h: res.height });
-    return items.length - res.placed;
-  }
+  const { gap, margin, fit } = p.arrange;
   const o = origin ?? contentBounds(items) ?? { x: 0, y: 0 };
-  const res = arrangeFrames(aspects, { x: o.x, y: o.y, width: ARRANGE_WIDTH, height: EMPTY_RECT.h }, { template, gap, margin, fit, resizeFrame: true });
-  for (let i = 0; i < res.placed; i++) items[i].frame = res.frames[i];
-  return items.length - res.placed;
+  const target: LayoutTarget = p.canvas.frame ? { frame: true } : { frame: false, x: o.x, y: o.y, w: ARRANGE_WIDTH };
+  return items.length - layoutInto(p, items, { template, gap, margin, fit }, target).placed;
+}
+
+const near = (a: number, b: number) => Math.abs(a - b) < 0.5;
+function groupTarget(p: Project, g: LayoutGroup): LayoutTarget {
+  const f = p.canvas.frame;
+  if (f && near(f.x, g.region.x) && near(f.y, g.region.y) && near(f.w, g.region.w)) return { frame: true };
+  return { frame: false, x: g.region.x, y: g.region.y, w: g.region.w };
+}
+
+const notFitMessage = (left: number) => (left <= 0 ? null : left === 1
+  ? "1 photo didn't fit this grid — it was left where it was"
+  : `${left} photos didn't fit this grid — they were left where they were`);
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+function assetName(p: Project, it: Item): string { return p.assets.find((a) => a.id === it.assetId)?.name ?? ''; }
+function byName(p: Project) {
+  return (a: Item, b: Item) => collator.compare(assetName(p, a), assetName(p, b)) || collator.compare(a.id, b.id);
+}
+function takenAt(p: Project, it: Item): number {
+  const s = p.assets.find((a) => a.id === it.assetId)?.takenAt;
+  return s ? Date.parse(s) : NaN;
+}
+function byDate(p: Project) {
+  const name = byName(p);
+  return (a: Item, b: Item) => {
+    const ta = takenAt(p, a), tb = takenAt(p, b);
+    const da = Number.isFinite(ta), db = Number.isFinite(tb);
+    if (da && db && ta !== tb) return ta - tb;
+    if (da !== db) return da ? -1 : 1;
+    return name(a, b);
+  };
+}
+/** Random permutation (Fisher–Yates with `rand`), retried so it differs from the input when possible. */
+function shuffled<T>(xs: T[]): T[] {
+  let out = [...xs];
+  for (let attempt = 0; attempt < 10; attempt++) {
+    out = [...xs];
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    if (xs.length < 2 || out.some((x, i) => x !== xs[i])) break;
+  }
+  return out;
 }
 
 function deepPatch(it: Item, patch: ItemPatch): void {
-  if (patch.frame) it.frame = { ...it.frame, ...patch.frame };
+  if (patch.lockPosition !== undefined) it.lockPosition = patch.lockPosition;
+  if (patch.frame && !it.lockPosition) it.frame = clampFrame({ ...it.frame, ...patch.frame });
   if (patch.style) {
     const { shadow, ...rest } = patch.style;
     it.style = { ...it.style, ...rest, shadow: { ...it.style.shadow, ...(shadow ?? {}) } };
@@ -224,15 +388,41 @@ function deepPatch(it: Item, patch: ItemPatch): void {
   if (patch.adjust && it.adjust) it.adjust = { ...it.adjust, ...patch.adjust };
   if (patch.text && it.text) it.text = { ...it.text, ...patch.text };
   if (patch.shape && it.shape) it.shape = { ...it.shape, ...patch.shape };
+  if (patch.fit !== undefined && it.kind === 'photo') it.fit = patch.fit;
   if (patch.locked !== undefined) it.locked = patch.locked;
   if (patch.hidden !== undefined) it.hidden = patch.hidden;
 }
 
-function cloneWithOffset(src: Item, d: number): Item {
+/** Copy with a fresh id, offset (dx, dy) and rotation delta; never a group member. */
+function cloneWith(src: Item, dx: number, dy: number, drot = 0): Item {
   const c = structuredClone(src) as Item;
   c.id = newItemId();
-  c.frame = { ...c.frame, x: c.frame.x + d, y: c.frame.y + d };
+  c.groupId = null;
+  c.frame = { ...c.frame, x: c.frame.x + dx, y: c.frame.y + dy, rotation: c.frame.rotation + drot };
   return c;
+}
+
+/** Inserts a copy of each `ids` item directly above its original; returns the copy ids (in z-order). */
+function duplicateWith(ids: string[], dx: number, dy: number, drot: number): string[] {
+  const set = new Set(ids);
+  if (!project.items.some((it) => set.has(it.id))) return [];
+  const copies: string[] = [];
+  commit((p) => {
+    const out: Item[] = [];
+    for (const it of p.items) {
+      out.push(it);
+      if (set.has(it.id)) { const c = cloneWith(it, dx, dy, drot); copies.push(c.id); out.push(c); }
+    }
+    p.items = out;
+  }, undefined, selectOnly(copies));
+  return copies;
+}
+
+/** Apply new frames (by id) to movable items in one undoable step; no-op when nothing changes. */
+function applyFrames(frames: Map<string, FrameRect>, coalesce?: string): void {
+  const changed = [...frames].filter(([id, f]) => { const it = getItem(id); return !!it && canMove(it as Item) && !sameFrame(it.frame, f); });
+  if (!changed.length) return;
+  commit((p) => { for (const [id, f] of changed) findItem(p, id)!.frame = { ...f }; }, coalesce);
 }
 
 export const actions = {
@@ -287,8 +477,34 @@ export const actions = {
     const it = getItem(itemId);
     if (!it || it.kind !== 'photo' || !getAsset(assetId)) return;
     commit((p) => {
-      const t = p.items.find((x) => x.id === itemId)!;
+      const t = findItem(p, itemId)!;
       t.assetId = assetId;
+      t.crop = defaultCrop();
+    });
+  },
+
+  /** Swap assetId + adjust between two photo items; frames/styles/fit stay; both crops reset to centred (zoom 1). */
+  swapPhotos(aId: string, bId: string): void {
+    const a = getItem(aId), b = getItem(bId);
+    if (!a || !b || aId === bId || a.kind !== 'photo' || b.kind !== 'photo') return;
+    commit((p) => {
+      const x = findItem(p, aId)!, y = findItem(p, bId)!;
+      [x.assetId, y.assetId] = [y.assetId, x.assetId];
+      [x.adjust, y.adjust] = [y.adjust, x.adjust];
+      x.crop = defaultCrop();
+      y.crop = defaultCrop();
+    });
+  },
+
+  /** Keep the centre and the frame's long side, set the aspect to the photo's; crop reset. Skips lockPosition. */
+  sizeFrameToPhoto(id: string): void {
+    const it = getItem(id);
+    if (!it || it.kind !== 'photo' || it.lockPosition) return;
+    commit((p) => {
+      const t = findItem(p, id)!;
+      const a = assetAspect(p, t.assetId), f = t.frame, L = Math.max(f.w, f.h);
+      const w = a >= 1 ? L : L * a, h = a >= 1 ? L / a : L;
+      t.frame = clampFrame({ ...f, x: f.x + f.w / 2 - w / 2, y: f.y + f.h / 2 - h / 2, w, h });
       t.crop = defaultCrop();
     });
   },
@@ -306,13 +522,17 @@ export const actions = {
     commit((p) => {
       p.assets = p.assets.filter((a) => a.id !== assetId);
       p.items = p.items.filter((it) => it.assetId !== assetId);
+      if (p.canvas.backgroundImage?.assetId === assetId) p.canvas.backgroundImage = null;
     });
   },
 
   addText(at?: { x: number; y: number }): string {
     const id = newItemId();
     commit((p) => {
-      p.items.push({ id, kind: 'text', frame: centredFrame(p, 1200, 200, at), style: defaultStyle(), locked: false, hidden: false, text: defaultText() });
+      p.items.push({
+        id, kind: 'text', frame: centredFrame(p, 1200, 200, at), style: defaultStyle(), locked: false, lockPosition: false, groupId: null,
+        hidden: false, text: defaultText(),
+      });
     }, undefined, () => ({ selection: [id], editingText: id, cropItem: null }));
     return id;
   },
@@ -320,31 +540,43 @@ export const actions = {
   addShape(type: 'rect' | 'ellipse', at?: { x: number; y: number }): string {
     const id = newItemId();
     commit((p) => {
-      p.items.push({ id, kind: 'shape', frame: centredFrame(p, 800, 600, at), style: defaultStyle(), locked: false, hidden: false, shape: defaultShape(type) });
+      p.items.push({
+        id, kind: 'shape', frame: centredFrame(p, 800, 600, at), style: defaultStyle(), locked: false, lockPosition: false, groupId: null,
+        hidden: false, shape: defaultShape(type),
+      });
     }, undefined, selectOnly([id]));
     return id;
   },
 
   // ---------------------------------------------------------------- editing
+  /** Deep patch. A frame patch is ignored for lockPosition items (unless the same patch clears lockPosition). */
   updateItem(id: string, patch: ItemPatch, coalesce?: Coalesce): void {
-    if (!getItem(id)) return;
-    commit((p) => {
-      const it = p.items.find((x) => x.id === id)!;
-      deepPatch(it, patch);
-      if (patch.frame) it.frame = clampFrame(it.frame);
-    }, coalesceKey('updateItem', [id], keyPaths(patch), coalesce));
+    const cur = getItem(id);
+    if (!cur) return;
+    const locked = patch.lockPosition ?? cur.lockPosition;
+    if (locked && patch.frame && Object.keys(patch).length === 1) return;
+    commit((p) => { deepPatch(findItem(p, id)!, patch); }, coalesceKey('updateItem', [id], keyPaths(patch), coalesce));
   },
 
+  /** Clamps w/h >= 20. lockPosition items are skipped. */
   setFrames(updates: { id: string; frame: Partial<FrameRect> }[], coalesce?: Coalesce): void {
-    const valid = updates.filter((u) => getItem(u.id));
+    const valid = updates.filter((u) => { const it = getItem(u.id); return !!it && !it.lockPosition; });
     if (!valid.length) return;
     const paths = valid.flatMap((u) => Object.keys(u.frame).map((k) => `frame.${k}`));
     commit((p) => {
       for (const u of valid) {
-        const it = p.items.find((x) => x.id === u.id)!;
+        const it = findItem(p, u.id)!;
         it.frame = clampFrame({ ...it.frame, ...u.frame });
       }
     }, coalesceKey('setFrames', valid.map((u) => u.id), paths, coalesce));
+  },
+
+  /** Ctrl+arrows: w += dw, h += dh keeping the (unrotated) top-left; clamps >= 20; skips locked/hidden/lockPosition. */
+  nudgeResize(ids: string[], dw: number, dh: number, coalesce?: Coalesce): void {
+    const targets = inZOrder(project, ids, canMove);
+    if (!targets.length || (!dw && !dh)) return;
+    const frames = new Map(targets.map((it) => [it.id, clampFrame({ ...it.frame, w: it.frame.w + dw, h: it.frame.h + dh })]));
+    applyFrames(frames, coalesceKey('nudgeResize', targets.map((it) => it.id), ['frame.w', 'frame.h'], coalesce));
   },
 
   remove(ids: string[]): void {
@@ -353,18 +585,28 @@ export const actions = {
     commit((p) => { p.items = p.items.filter((it) => !set.has(it.id)); });
   },
 
+  /** Copies directly above their originals, +60,+60; selects the copies; remembers the delta for duplicateRepeat. */
   duplicate(ids: string[]): string[] {
-    const set = new Set(ids);
-    if (!project.items.some((it) => set.has(it.id))) return [];
-    const copies: string[] = [];
-    commit((p) => {
-      const out: Item[] = [];
-      for (const it of p.items) {
-        out.push(it);
-        if (set.has(it.id)) { const c = cloneWithOffset(it, STEP); copies.push(c.id); out.push(c); }
-      }
-      p.items = out;
-    }, undefined, selectOnly(copies));
+    const copies = duplicateWith(ids, STEP, STEP, 0);
+    if (copies.length) lastDup = { ids: copies, dx: STEP, dy: STEP, drot: 0 };
+    return copies;
+  },
+
+  /** Canvas calls this after an Alt-drag duplicate: delta = to[0] − from[0] (centre offset, rotation). */
+  recordDuplicateDelta(fromIds: string[], toIds: string[]): void {
+    const a = fromIds.length ? getItem(fromIds[0]) : undefined, b = toIds.length ? getItem(toIds[0]) : undefined;
+    if (!a || !b) return;
+    const ca = { x: a.frame.x + a.frame.w / 2, y: a.frame.y + a.frame.h / 2 };
+    const cb = { x: b.frame.x + b.frame.w / 2, y: b.frame.y + b.frame.h / 2 };
+    lastDup = { ids: toIds.filter((id) => getItem(id)), dx: cb.x - ca.x, dy: cb.y - ca.y, drot: b.frame.rotation - a.frame.rotation };
+  },
+
+  /** Ctrl+D: duplicate the selection (or the last copies) with the remembered offset + rotation delta. */
+  duplicateRepeat(): string[] {
+    const d = lastDup ?? { ids: [], dx: STEP, dy: STEP, drot: 0 };
+    const src = ui.selection.length ? ui.selection : d.ids;
+    const copies = duplicateWith(src, d.dx, d.dy, d.drot);
+    if (copies.length) lastDup = { ids: copies, dx: d.dx, dy: d.dy, drot: d.drot };
     return copies;
   },
 
@@ -381,7 +623,7 @@ export const actions = {
     pasteCount++;
     const ids: string[] = [];
     commit((p) => {
-      for (const it of src) { const c = cloneWithOffset(it, STEP * pasteCount); ids.push(c.id); p.items.push(c); }
+      for (const it of src) { const c = cloneWith(it, STEP * pasteCount, STEP * pasteCount); ids.push(c.id); p.items.push(c); }
     }, undefined, selectOnly(ids));
     return ids;
   },
@@ -411,11 +653,11 @@ export const actions = {
   },
 
   align(ids: string[], op: AlignOp): void {
-    const targets = inZOrder(project, ids, isFree);
+    const targets = inZOrder(project, ids, canMove);
     if (!targets.length) return;
     if (targets.length === 1 && !project.canvas.frame) return;   // single item aligns to the frame only
     const ref = targets.length === 1 ? project.canvas.frame! : unionBounds(targets);
-    const moves = new Map<string, { dx: number; dy: number }>();
+    const frames = new Map<string, FrameRect>();
     for (const it of targets) {
       const b = rotatedBounds(it.frame);
       let dx = 0, dy = 0;
@@ -425,44 +667,37 @@ export const actions = {
       else if (op === 'top') dy = ref.y - b.y;
       else if (op === 'bottom') dy = ref.y + ref.h - (b.y + b.h);
       else dy = ref.y + ref.h / 2 - (b.y + b.h / 2);
-      if (dx || dy) moves.set(it.id, { dx, dy });
+      if (dx || dy) frames.set(it.id, { ...it.frame, x: it.frame.x + dx, y: it.frame.y + dy });
     }
-    if (!moves.size) return;
-    commit((p) => {
-      for (const it of p.items) {
-        const m = moves.get(it.id);
-        if (m) it.frame = { ...it.frame, x: it.frame.x + m.dx, y: it.frame.y + m.dy };
-      }
-    });
+    applyFrames(frames);
   },
 
   distribute(ids: string[], axis: 'h' | 'v'): void {
-    const targets = inZOrder(project, ids, isFree);
+    const targets = inZOrder(project, ids, canMove);
     if (targets.length < 3) return;
     const h = axis === 'h';
     const entries = targets.map((it) => {
       const b = rotatedBounds(it.frame);
-      return { id: it.id, start: h ? b.x : b.y, size: h ? b.w : b.h };
+      return { it, start: h ? b.x : b.y, size: h ? b.w : b.h };
     }).sort((a, b) => (a.start + a.size / 2) - (b.start + b.size / 2));
     const first = entries[0], last = entries[entries.length - 1];
     const span = last.start + last.size - first.start;
     const gap = (span - entries.reduce((s, e) => s + e.size, 0)) / (entries.length - 1);
-    const delta = new Map<string, number>();
+    const frames = new Map<string, FrameRect>();
     let pos = first.start;
-    for (const e of entries) { delta.set(e.id, pos - e.start); pos += e.size + gap; }
-    if ([...delta.values()].every((d) => Math.abs(d) < 1e-9)) return;
-    commit((p) => {
-      for (const it of p.items) {
-        const d = delta.get(it.id);
-        if (d) it.frame = h ? { ...it.frame, x: it.frame.x + d } : { ...it.frame, y: it.frame.y + d };
-      }
-    });
+    for (const e of entries) {
+      const d = pos - e.start;
+      if (Math.abs(d) >= 1e-9) frames.set(e.it.id, h ? { ...e.it.frame, x: e.it.frame.x + d } : { ...e.it.frame, y: e.it.frame.y + d });
+      pos += e.size + gap;
+    }
+    applyFrames(frames);
   },
 
-  /** Item frame = canvas frame (rotation 0), sent to back. No-op without a frame. */
+  /** Item frame = canvas frame (rotation 0), sent to back. No-op without a frame or for lockPosition items. */
   fillFrame(id: string): void {
     const f = project.canvas.frame;
-    if (!getItem(id) || !f) return;
+    const cur = getItem(id);
+    if (!cur || !f || cur.lockPosition) return;
     commit((p) => {
       const i = p.items.findIndex((x) => x.id === id);
       const [it] = p.items.splice(i, 1);
@@ -471,16 +706,141 @@ export const actions = {
     });
   },
 
-  arrange(ids: string[] | null): void {
-    const isTarget = (it: Item) => it.kind === 'photo' && isFree(it);
-    const chosen = (ids === null ? project.items.filter(isTarget) : inZOrder(project, ids, isTarget)).map((it) => it.id);
-    if (!chosen.length) return;
+  // ---------------------------------------------------------------- arrange & layout groups
+  /** See the top-of-file notes. Returns the layout group id (null when nothing / fewer than 2 photos were placed). */
+  arrange(ids: string[] | null, opts: ArrangeActionOpts = {}): string | null {
+    const isTarget = (it: Item) => isPhoto(it) && canMove(it);
+    const chosen = targetsOf(project, ids, isTarget);
+    if (!chosen.length) return null;
+    const setKey = chosen.map((it) => it.id).sort().join(',');
+    const reuse = project.groups.find((g) => g.itemIds.length === chosen.length && [...g.itemIds].sort().join(',') === setKey);
+    const byId = new Map(chosen.map((it) => [it.id, it]));
+    const base = reuse ? reuse.itemIds.map((id) => byId.get(id)!) : chosen;
+    const order = opts.order ?? 'current';
+    let ordered = [...base];
+    let desc = false;
+    if (order === 'name' || order === 'date') {
+      const prev = lastOrder.get(setKey);
+      desc = !!prev && prev.order === order && !prev.desc;
+      ordered.sort(order === 'name' ? byName(project) : byDate(project));
+      if (desc) ordered.reverse();
+    } else if (order === 'shuffle') ordered = shuffled(base);
+    lastOrder.set(setKey, { order, desc });
+    const orderIds = ordered.map((it) => it.id);
+    const s: LayoutSettings = reuse && opts.order !== undefined && opts.template === undefined
+      ? { template: reuse.template, gap: reuse.gap, margin: reuse.margin, fit: reuse.fit }
+      : { template: opts.template ?? project.arrange.template, gap: project.arrange.gap, margin: project.arrange.margin, fit: project.arrange.fit };
     let left = 0;
-    commit((p) => { left = arrangeInto(p, inZOrder(p, chosen)); }, undefined, () => ({
-      message: left === 0 ? null : left === 1
-        ? "1 photo didn't fit this grid — it was left where it was"
-        : `${left} photos didn't fit this grid — they were left where they were`,
-    }));
+    let gid: string | null = null;
+    commit((p) => {
+      const items = orderIds.map((id) => findItem(p, id)!);
+      let target: LayoutTarget;
+      if (p.canvas.frame) target = { frame: true };
+      else if (reuse) target = { frame: false, x: reuse.region.x, y: reuse.region.y, w: reuse.region.w };
+      else { const o = contentBounds(items) ?? { x: 0, y: 0 }; target = { frame: false, x: o.x, y: o.y, w: ARRANGE_WIDTH }; }
+      const { placed, region } = layoutInto(p, items, s, target);
+      left = items.length - placed;
+      for (const it of items) it.groupId = null;
+      if (placed < 2) return;
+      const members = items.slice(0, placed);
+      const id = reuse?.id ?? newGroupId();
+      const g: LayoutGroup = {
+        id, template: s.template, gap: s.gap, margin: s.margin, fit: s.fit,
+        radius: reuse ? reuse.radius : members[0].style.radius, region, itemIds: members.map((it) => it.id),
+      };
+      for (const it of members) it.groupId = id;
+      p.groups = [...p.groups.filter((x) => x.id !== id), g];
+      gid = id;
+    }, undefined, () => ({ message: notFitMessage(left) }), true);
+    return gid;
+  },
+
+  /** Patch a group's settings and re-run its layout live (radius → members' style.radius). */
+  setGroup(groupId: string, patch: GroupPatch, coalesce?: Coalesce): void {
+    if (!getGroup(groupId)) return;
+    let left = 0;
+    commit((p) => {
+      const g = p.groups.find((x) => x.id === groupId)!;
+      Object.assign(g, patch);
+      const items = g.itemIds.map((id) => findItem(p, id)!);
+      const { placed, region } = layoutInto(p, items, g, groupTarget(p, g));
+      g.region = region;
+      left = items.length - placed;
+      if (patch.radius !== undefined) for (const it of items) it.style.radius = patch.radius;
+    }, coalesceKey('setGroup', [groupId], Object.keys(patch), coalesce), () => ({ message: notFitMessage(left) }), true);
+  },
+
+  /** Drag a group gutter; see the top-of-file notes. Returns the applied (clamped) delta. */
+  moveGutter(groupId: string, edge: GutterEdge, delta: number, opts: { onlyNeighbours: boolean } = { onlyNeighbours: false }, coalesce?: Coalesce): number {
+    const g = getGroup(groupId);
+    if (!g || !delta) return 0;
+    const members = g.itemIds.map((id) => getItem(id)).filter((it): it is Readonly<Item> => !!it && !it.lockPosition && !it.hidden);
+    const only = opts.onlyNeighbours && edge.ids?.length
+      ? members.map((it, i) => (edge.ids!.includes(it.id) ? i : -1)).filter((i) => i >= 0) : undefined;
+    const res = gutterMove(members.map((it) => it.frame), edge.axis, edge.at, g.gap, delta, { only });
+    if (!res.applied) return 0;
+    commit((p) => {
+      res.frames.forEach((f, i) => { findItem(p, members[i].id)!.frame = { ...f }; });
+    }, coalesceKey('moveGutter', [groupId], [edge.axis], coalesce), undefined, true);
+    return res.applied;
+  },
+
+  /** Keep frames, clear groupIds, drop the group. */
+  ungroup(groupId: string): void {
+    if (!getGroup(groupId)) return;
+    commit((p) => {
+      p.groups = p.groups.filter((g) => g.id !== groupId);
+      for (const it of p.items) if (it.groupId === groupId) it.groupId = null;
+    });
+  },
+
+  /** Scatter around the current centre, ±8° rotation, ~30% overlap. Deterministic for an injected rand. */
+  pile(ids: string[] | null, random: () => number = rand): void {
+    const targets = targetsOf(project, ids, canMove, isPhoto);
+    if (!targets.length) return;
+    const out = pileFrames(targets.map((it) => it.frame), random);
+    applyFrames(new Map(targets.map((it, i) => [it.id, out[i]])));
+  },
+
+  /** Rotation → 0 (about the centre). */
+  straighten(ids: string[] | null): void {
+    const targets = targetsOf(project, ids, canMove);
+    applyFrames(new Map(targets.map((it) => [it.id, { ...it.frame, rotation: 0 }])));
+  },
+
+  /** Remove overlaps between the targets' rotated bounds with minimal movement; keeps rotation and size. */
+  spreadEvenly(ids: string[] | null): void {
+    const targets = targetsOf(project, ids, canMove);
+    if (targets.length < 2) return;
+    const out = spreadFrames(targets.map((it) => it.frame));
+    applyFrames(new Map(targets.map((it, i) => [it.id, out[i]])));
+  },
+
+  /** Shelf pack in reading order (centre y, then x) around the original union centre, arrange.gap apart. */
+  pack(ids: string[] | null): void {
+    const targets = targetsOf(project, ids, canMove, isPhoto);
+    if (!targets.length) return;
+    const c = (it: Item) => { const b = rotatedBounds(it.frame); return { x: b.x + b.w / 2, y: b.y + b.h / 2 }; };
+    const sorted = [...targets].sort((a, b) => c(a).y - c(b).y || c(a).x - c(b).x);
+    const out = packFrames(sorted.map((it) => it.frame), project.arrange.gap);
+    applyFrames(new Map(sorted.map((it, i) => [it.id, out[i]])));
+  },
+
+  /** Same height / width / area, from the first id or the average; keeps each centre and aspect. */
+  normalize(ids: string[], dim: 'height' | 'width' | 'area', from: 'first' | 'average'): void {
+    const targets = inIdOrder(project, ids, canMove);
+    if (targets.length < 2) return;
+    const val = (f: FrameRect) => (dim === 'height' ? f.h : dim === 'width' ? f.w : f.w * f.h);
+    const ref = from === 'first' ? val(targets[0].frame) : targets.reduce((s, it) => s + val(it.frame), 0) / targets.length;
+    const frames = new Map<string, FrameRect>();
+    for (const it of targets) {
+      const f = it.frame, v = val(f);
+      if (!(v > 0)) continue;
+      const k = dim === 'area' ? Math.sqrt(ref / v) : ref / v;
+      const w = f.w * k, h = f.h * k;
+      frames.set(it.id, { ...f, x: f.x + f.w / 2 - w / 2, y: f.y + f.h / 2 - h / 2, w, h });
+    }
+    applyFrames(frames);
   },
 
   setCanvas(patch: Partial<Project['canvas']>, coalesce?: Coalesce): void {
@@ -503,6 +863,31 @@ export const actions = {
     const r = contentRegion(project);
     if (!r) return;
     actions.setFrame(r);
+  },
+
+  /**
+   * Ctrl+Alt+G: frame = bounds of the (visible) ids + padding (a single photo → 0 padding). With nothing selected
+   * while editing the frame, toggles the frame OFF (removed, frame editing left) — one undo step.
+   */
+  frameSelection(ids: string[]): void {
+    const items = inZOrder(project, ids, (it) => !it.hidden && it.frame.w > 0 && it.frame.h > 0);
+    if (!items.length) {
+      if (ids.length || !ui.editingFrame || !project.canvas.frame) return;
+      commit((p) => { p.canvas.frame = null; }, undefined, () => ({ editingFrame: false }));
+      return;
+    }
+    const b = unionBounds(items), pad = fitPadding(project, items);
+    actions.setFrame({ x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad });
+  },
+
+  /** Fit the frame to content (+padding; single photo → 0) on one axis, keeping the other. No-op without a frame. */
+  fitFrameAxis(axis: 'x' | 'y' | 'both'): void {
+    const f = project.canvas.frame, r = contentRegion(project, true);
+    if (!f || !r) return;
+    actions.setFrame({
+      x: axis === 'y' ? f.x : r.x, w: axis === 'y' ? f.w : r.w,
+      y: axis === 'x' ? f.y : r.y, h: axis === 'x' ? f.h : r.h,
+    });
   },
 
   /** Frame w/h = ratio keeping the centre and the area (starting from content+padding, or 3000×2250 at 0,0). */
@@ -597,13 +982,16 @@ export const actions = {
       ? { x: f.x, y: f.y, w: f.w, h: f.h } : null;
     if (!(Number.isFinite(p.canvas.padding) && p.canvas.padding >= 0)) p.canvas.padding = d.canvas.padding;
     if (p.canvas.background !== null && typeof p.canvas.background !== 'string') p.canvas.background = d.canvas.background;
+    p.groups = (Array.isArray(p.groups) ? p.groups : []).filter((g) => g && typeof g.id === 'string' && Array.isArray(g.itemIds));
     const unframed = p.items.filter((it) => it.kind === 'photo' && !(it.frame.w > 0 && it.frame.h > 0));
+    for (const it of unframed) it.groupId = null;
     arrangeInto(p, unframed, 'auto-rows');
     for (const it of p.items) {
       if (it.frame.w > 0 && it.frame.h > 0) continue;
       if (it.kind === 'text') it.frame = centredFrame(p, 1200, 200);
       if (it.kind === 'shape') it.frame = centredFrame(p, 800, 600);
     }
+    cleanGroups(p);
     resetState(p, path);
     emit();
   },
@@ -620,17 +1008,22 @@ function resetState(p: Project, path: string | null): void {
   undoStack = [];
   redoStack = [];
   lastEdit = null;
+  lastOrder = new Map();
+  lastDup = null;
   nextAssetId = Math.max(nextAssetId, 1 + Math.max(0, ...p.assets.map((a) => idNum(a.id, 'a'))));
   nextItemId = Math.max(nextItemId, 1 + Math.max(0, ...p.items.map((it) => idNum(it.id, 'i'))));
+  nextGroupId = Math.max(nextGroupId, 1 + Math.max(0, ...p.groups.map((g) => idNum(g.id, 'g'))));
 }
 
-/** Test helper: reset everything including id counters, clipboard, listeners and clock. */
+/** Test helper: reset everything including id counters, clipboard, listeners, clock and random source. */
 export function __resetForTests(): void {
   nextAssetId = 1;
   nextItemId = 1;
+  nextGroupId = 1;
   clipboard = [];
   pasteCount = 0;
   resetState(defaultProject(), null);
   listeners.clear();
   now = () => Date.now();
+  rand = Math.random;
 }

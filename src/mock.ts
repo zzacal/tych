@@ -196,7 +196,7 @@ function photoTile(bmp: ImageBitmap, L: ExportPhoto, k: number): HTMLCanvasEleme
   c.width = fw; c.height = fh;
   const t = c.getContext('2d')!;
   t.imageSmoothingQuality = 'high';
-  const p = photoPlacement({ x: 0, y: 0, w: fw, h: fh }, bmp.width, bmp.height, L.crop);
+  const p = photoPlacement({ x: 0, y: 0, w: fw, h: fh }, bmp.width, bmp.height, L.crop, L.fit ?? 'cover');
   t.save();
   t.translate(p.x + p.w / 2, p.y + p.h / 2);
   t.scale(L.adjust.flipX ? -1 : 1, L.adjust.flipY ? -1 : 1);
@@ -241,7 +241,32 @@ async function decodeBase64Png(b64: string): Promise<ImageBitmap> {
 /** Last export blob (browser mode), for tests and for re-download. */
 export let lastExport: { blob: Blob; width: number; height: number; name: string } | null = null;
 
-export async function exportCollage(req: ExportRequest): Promise<ExportResult> {
+type BitmapSource = (path: string) => Promise<ImageBitmap>;
+const mockBitmap: BitmapSource = path => decode(fileFor(path));
+
+/** Frame background photo: cover = scale to cover the region, tile = repeat at tileSize doc units; optional blur. */
+function drawBackgroundImage(ctx: CanvasRenderingContext2D, bmp: ImageBitmap, bg: NonNullable<ExportRequest['backgroundImage']>, k: number, W: number, H: number) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  ctx.clip();
+  const blur = Math.max(0, bg.blur) * k;
+  if (blur > 0) ctx.filter = `blur(${blur / 2}px)`;     // blur = 2σ (like the shadow convention)
+  if (bg.mode === 'tile') {
+    const tw = Math.max(1, bg.tileSize * k), th = tw * bmp.height / bmp.width;
+    for (let y = 0; y < H; y += th) for (let x = 0; x < W; x += tw) ctx.drawImage(bmp, x, y, tw, th);
+  } else {
+    // overscan by the blur radius so edges don't fade in
+    const pad = blur * 1.5;
+    const s = Math.max((W + 2 * pad) / bmp.width, (H + 2 * pad) / bmp.height);
+    const w = bmp.width * s, h = bmp.height * s;
+    ctx.drawImage(bmp, (W - w) / 2, (H - h) / 2, w, h);
+  }
+  ctx.restore();
+}
+
+/** Render an export request with the 2D canvas (browser mock; also the Copy-as-PNG fallback in Tauri). */
+export async function renderRequest(req: ExportRequest, getBitmap: BitmapSource = mockBitmap, onProgress?: (done: number, total: number) => void): Promise<HTMLCanvasElement> {
   const k = req.longEdge / Math.max(req.docWidth, req.docHeight);
   const W = Math.round(req.docWidth * k), H = Math.round(req.docHeight * k);
   const c = document.createElement('canvas');
@@ -255,27 +280,51 @@ export async function exportCollage(req: ExportRequest): Promise<ExportResult> {
   }
   ctx.imageSmoothingQuality = 'high';
   const total = req.layers.length;
-  const emit = (done: number) => progressListeners.forEach(cb => cb(done, total));
-  emit(0);
+  onProgress?.(0, total);
   const bitmaps = new Map<string, ImageBitmap>();
+  const bitmap = async (path: string) => {
+    let bmp = bitmaps.get(path);
+    if (!bmp) { bmp = await getBitmap(path); bitmaps.set(path, bmp); }
+    return bmp;
+  };
   try {
+    if (req.backgroundImage) drawBackgroundImage(ctx, await bitmap(req.backgroundImage.path), req.backgroundImage, k, W, H);
     for (let i = 0; i < total; i++) {
       const L = req.layers[i];
-      if (L.kind === 'photo') {
-        let bmp = bitmaps.get(L.path);
-        if (!bmp) { bmp = await decode(fileFor(L.path)); bitmaps.set(L.path, bmp); }
-        drawPhoto(ctx, bmp, L, k);
-      } else {
-        drawRaster(ctx, await decodeBase64Png(L.pngBase64), L, k);
-      }
-      emit(i + 1);
+      if (L.kind === 'photo') drawPhoto(ctx, await bitmap(L.path), L, k);
+      else drawRaster(ctx, await decodeBase64Png(L.pngBase64), L, k);
+      onProgress?.(i + 1, total);
     }
   } finally {
     bitmaps.forEach(b => b.close());
   }
+  return c;
+}
+
+export const canvasToBlob = (c: HTMLCanvasElement, type = 'image/png', quality?: number) =>
+  new Promise<Blob>((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('Image encoding failed'))), type, quality));
+
+/** Put a PNG on the system clipboard via the webview Clipboard API. Accepts a promise so it can be called synchronously from a user gesture. */
+export async function writePngToClipboard(png: Blob | Promise<Blob>): Promise<void> {
+  if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') throw new Error('This browser cannot write images to the clipboard');
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+}
+
+export async function exportCollage(req: ExportRequest): Promise<ExportResult> {
+  const emit = (done: number, total: number) => progressListeners.forEach(cb => cb(done, total));
+  if (req.toClipboard) {
+    // Start the clipboard write synchronously (keeps the user activation) with a pending blob.
+    let size = { w: 0, h: 0 };
+    const png = renderRequest({ ...req, format: 'png' }, mockBitmap, emit).then(c => { size = { w: c.width, h: c.height }; return canvasToBlob(c); });
+    await writePngToClipboard(png);
+    const blob = await png;
+    lastExport = { blob, width: size.w, height: size.h, name: 'clipboard.png' };
+    if (!req.outPath) return { path: '', width: size.w, height: size.h };
+  }
+  const c = await renderRequest(req, mockBitmap, emit);
+  const W = c.width, H = c.height;
   const type = req.format === 'png' ? 'image/png' : req.format === 'webp' ? 'image/webp' : 'image/jpeg';
-  const blob = await new Promise<Blob | null>(res => c.toBlob(res, type, req.quality / 100));
-  if (!blob) throw new Error('Image encoding failed');
+  const blob = await canvasToBlob(c, type, req.quality / 100);
   lastExport = { blob, width: W, height: H, name: baseName(req.outPath) };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -329,4 +378,18 @@ export async function loadProject(path: string): Promise<Project> {
     else a.missing = true; // File objects don't survive a reload
   }
   return p;
+}
+
+// ---------- crash-recovery autosave (browser; also the fallback in Tauri until Rust has the commands) ----------
+const AUTOSAVE_KEY = 'tych:autosave';
+export function autosaveLocal(data: unknown): void { localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(data)); }
+export function loadAutosaveLocal<T>(): T | null {
+  const raw = localStorage.getItem(AUTOSAVE_KEY);
+  if (!raw) return null;
+  try { return JSON.parse(raw) as T; } catch { return null; }
+}
+export function clearAutosaveLocal(): void { localStorage.removeItem(AUTOSAVE_KEY); }
+/** Browser: File objects don't survive a reload, so recovered photos are missing until re-added. */
+export function markMissingAssets(p: Project): void {
+  for (const a of p.assets ?? []) { if (files.has(a.path)) delete a.missing; else a.missing = true; }
 }

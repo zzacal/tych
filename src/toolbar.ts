@@ -1,5 +1,8 @@
 // Toolbar buttons. Pure view: handlers are supplied by main.ts.
 import type { Template } from './model';
+import type { ArrangeOrder } from './v4';
+
+export type TidyOp = 'pack' | 'pile' | 'straighten' | 'spreadEvenly';
 
 export const TEMPLATES: [Template, string][] = [
   ['auto-rows', 'Auto rows'], ['grid-auto', 'Grid (auto)'],
@@ -13,6 +16,9 @@ export interface ToolbarHandlers {
   open(): void; save(): void; exportImage(): void;
   undo(): void; redo(): void;
   arrange(): void; setTemplate(t: Template): void;
+  /** Arrange ▾ menu: one-shot layouts on the selection (>= 2) or everything. */
+  tidy(op: TidyOp): void; arrangeOrdered(order: ArrangeOrder): void;
+  canTidy(op: TidyOp): boolean; canOrder(): boolean;
   toggleFrame(): void;
   fitView(): void; zoom100(): void; zoomOut(): void; zoomIn(): void;
 }
@@ -74,7 +80,54 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
     tpl.appendChild(o);
   }
   tpl.addEventListener('change', () => { h.setTemplate(tpl.value as Template); h.arrange(); tpl.blur(); });
-  group(arrange, tpl);
+  // Arrange ▾ : a small menu of plain text items
+  const more = btn('More ▾', 'More arrange actions', () => toggleMenu());
+  more.setAttribute('aria-haspopup', 'menu');
+  const menu = document.createElement('div');
+  menu.className = 'menu';
+  menu.setAttribute('role', 'menu');
+  menu.hidden = true;
+  const entries: { b: HTMLButtonElement; enabled: () => boolean }[] = [];
+  const item = (label: string, title: string, run: () => void, enabled: () => boolean) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = label; b.title = title;
+    b.setAttribute('role', 'menuitem');
+    b.addEventListener('click', () => { closeMenu(); run(); });
+    menu.appendChild(b);
+    entries.push({ b, enabled });
+  };
+  const line = () => { const hr = document.createElement('hr'); menu.appendChild(hr); };
+  const tidy = (op: TidyOp, label: string, title: string) => item(label, title, () => h.tidy(op), () => h.canTidy(op));
+  tidy('pack', 'Pack', 'Pack tightly around the current centre (selection, or everything)');
+  tidy('pile', 'Pile', 'Scatter into an overlapping pile with small random rotations');
+  tidy('straighten', 'Straighten', 'Set every rotation to 0');
+  tidy('spreadEvenly', 'Spread evenly', 'Remove overlaps, moving items as little as possible');
+  line();
+  item('Order by name', 'Arrange with the current template, ordered by file name (again = reverse)', () => h.arrangeOrdered('name'), h.canOrder);
+  item('Order by date', 'Arrange with the current template, ordered by date taken (again = reverse)', () => h.arrangeOrdered('date'), h.canOrder);
+  item('Shuffle', 'Arrange with the current template in a random order', () => h.arrangeOrdered('shuffle'), h.canOrder);
+  const wrap = document.createElement('div');
+  wrap.className = 'menu-wrap';
+  wrap.append(more, menu);
+  const onDoc = (e: Event) => { if (!wrap.contains(e.target as Node)) closeMenu(); };
+  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); closeMenu(); } };
+  function closeMenu() {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    more.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onDoc, true);
+    window.removeEventListener('keydown', onKey, true);
+  }
+  function toggleMenu() {
+    if (!menu.hidden) { closeMenu(); return; }
+    for (const e of entries) e.b.disabled = !hasPhotosNow || !e.enabled();
+    menu.hidden = false;
+    more.setAttribute('aria-expanded', 'true');
+    document.addEventListener('pointerdown', onDoc, true);
+    window.addEventListener('keydown', onKey, true);
+  }
+  let hasPhotosNow = false;
+  group(arrange, tpl, wrap);
   sep();
   group(
     btn('Fit', `Fit view (${mod}0)`, h.fitView),
@@ -94,6 +147,8 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
         : s.hasFrame ? 'Edit the export frame: drag to move, handles to resize' : 'Add an export frame around the content and edit it';
       exp.textContent = s.exporting ? 'Exporting…' : 'Export';
       arrange.disabled = !s.hasPhotos;
+      hasPhotosNow = s.hasItems;
+      more.disabled = !s.hasItems;
       arrange.title = `${s.arrangeLabel} (${mod}G)`;
       if (document.activeElement !== tpl && tpl.value !== s.template) tpl.value = s.template;
     },
