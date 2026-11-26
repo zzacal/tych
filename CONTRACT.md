@@ -108,6 +108,76 @@ Behaviour (from prototype): grey pasteboard, document rect with background colou
 - Browser mode (`npm run dev` in a normal browser, for testing without Tauri): `src/mock.ts` implements the same functions as `src/api.ts` using File objects: files chosen via `<input type=file>` or dropped are registered as `mock://<n>/<name>` paths; preview = object URL; export renders with a 2D canvas and downloads; save/load use localStorage. `api.ts` routes to `mock.ts` when `!isTauri` (shell worker may add that routing to api.ts — keep the exported signatures unchanged). Expose `window.__tych = { store, actions, addFiles(files: File[]) }` in browser mode for automated tests.
 - Preview images: load with `previewUrl(path, 2048)` lazily, cache per assetId, revoke on removal.
 
+## v0.2 — Freeform (supersedes conflicting text above)
+
+User feedback: auto rows/grids alone are too rigid ("I can only stack them vertically"). Freeform is now the
+DEFAULT mode: every photo is a free object (move / resize / rotate / z-order) anywhere on the canvas.
+Auto rows and grid templates remain as modes and as one-click "Tidy up" arrangers.
+
+Model (`src/model.ts`, already updated by lead): `LayoutMode = 'free' | 'auto' | 'grid'` (default 'free');
+`Item.frame?: FrameRect {x,y,w,h,rotation}` (unrotated rect in doc units, rotation = degrees clockwise about
+its centre); `Project.canvas.height` (canvas height in free mode when `frame.shape === 'free'`, default 2250);
+`Cell.rotation` (0 in auto/grid); `ExportCell.rotation`; helpers `normalizeProject()`, `rotatedBounds()`.
+
+### Layout (`computeLayout`) in free mode
+- `height = frame.shape === 'free' ? canvas.height : DOC_WIDTH / shape`.
+- `cells = items.map((it, i) => ({ ...it.frame, itemIndex: i }))` in item order (later = drawn on top).
+  Item without a frame: fallback rect centred on the canvas, width DOC_WIDTH/3, photo aspect, rotation 0.
+- `overflow = 0`. auto/grid cells get `rotation: 0`.
+- Export a helper `autoFrames(project): FrameRect[]` = the auto-rows rects for all items (rotation 0) plus
+  the resulting height — used by the store for first import and Tidy up:
+  `export function autoArrange(project): { frames: FrameRect[]; height: number }`.
+
+### Store additions
+```ts
+actions.setArrange({ mode })             // switching TO 'free' snapshots the CURRENT layout cells into item.frame
+                                         //   (overflow grid items get default placements), canvas.height = current layout height.
+                                         // switching away keeps frames on items (harmless) — undo restores everything.
+actions.setItemFrame(i: number, patch: Partial<FrameRect>, coalesce?: boolean | string): void   // undoable; coalesce key default `frame:<itemId>`
+actions.placeAt(assetId: string, x: number, y: number): void     // free mode (tray drop): if in collage move its centre to (x,y) and bring
+                                                                 // to front; else create an item there (default size) on top. Select it.
+actions.bringForward(i) / sendBackward(i) / bringToFront(i) / sendToBack(i)   // reorder items; selection follows
+actions.tidy(): void                     // free mode: frames = autoArrange(); if shape free, canvas.height = its height. One undo entry.
+actions.fitCanvasToPhotos(): void        // free mode + shape free: scale/translate all frames so the union of rotatedBounds()
+                                         // plus arrange.margin fits exactly W wide; canvas.height follows. No-op without items.
+```
+- `addAssets` in free mode: if the collage had NO items before the call → place all new items with `autoArrange`
+  and set canvas.height (when shape free). Otherwise each new item gets a default frame: w = DOC_WIDTH/3 (shrink so
+  it fits the canvas), h = w/aspect, centred on the canvas, cascading +60/+60 per new item, appended (on top).
+- `loadProject` runs `normalizeProject`; in free mode, items lacking frames get default frames.
+- Default min frame size 40 doc units (clamp in setItemFrame).
+
+### Canvas additions
+- `clientToDoc(clientX, clientY): { x: number; y: number }`.
+- `hitTest` in free mode returns the TOPMOST item whose rotated rect contains the point.
+- Free-mode interaction: plain drag on a photo MOVES it (live), with snapping of its rotatedBounds edges/centre to
+  canvas edges/centre lines and other photos' bounds edges/centres (threshold 6 screen px, thin magenta guide lines
+  while snapping, hold Alt to disable). Selected photo shows a Konva.Transformer: corner anchors keep the photo's
+  current frame aspect, middle anchors change the frame shape freely (photo re-covers the frame via photoPlacement —
+  i.e. the crop adapts), rotation anchor with `rotationSnaps` every 15° (tolerance 5°). Bake Konva scale into w/h,
+  min size 40 doc units, commit via `actions.setItemFrame(..., true)` during transform (live) — coalesced into one undo.
+  Double-click = crop mode inside the frame (pan/zoom as before, handles hidden). Wheel over photo = crop zoom.
+  No swap in free mode. Click empty canvas/pasteboard = deselect. Items may extend past the canvas; the pasteboard
+  shows them dimmed outside the canvas rect (or simply clipped — your call, export clips).
+- Konva node convention: Group at (cx, cy) with offset (w/2, h/2) and `rotation` → frame {x: cx-w/2, y: cy-h/2, w, h, rotation}.
+
+### Shell additions
+- Layout select: "Freeform" (first, default), "Auto rows", grid templates. In free mode the Arrange section shows
+  buttons "Tidy up (auto rows)" → actions.tidy() and "Fit canvas to photos" (enabled only when shape is free);
+  Fit (fill/pad) select disabled in free mode; Gap/Margin still used by Tidy.
+- Selection section in free mode: X, Y, W, H, Rotation° number inputs (coalesced setItemFrame), buttons
+  "To front", "Forward", "Backward", "To back". Shortcuts: Ctrl/Cmd+] forward, Ctrl/Cmd+[ backward, +Shift = to
+  front/back; Arrow keys nudge 10 doc units (Shift = 50) in free mode (coalesced); Alt+Arrows reorder stays for auto/grid.
+- Tray drop in free mode → `actions.placeAt(assetId, ...canvas.clientToDoc(x, y))`; auto/grid unchanged.
+- Export passes `rotation` per cell. Toolbar hint text depends on mode
+  (free: "Drag to move · handles resize/rotate · double-click to crop · Del removes").
+
+### Rust export
+- `ExportCell.rotation` (f64 degrees clockwise about the cell centre, `#[serde(default)]`).
+- Render the cell's photo into a w×h buffer exactly as now (crop/resize/clip), then if rotation ≠ 0 composite it
+  rotated about the cell centre onto the canvas with bilinear inverse mapping and anti-aliased edges (coverage alpha),
+  clipped to the canvas. rotation 0 must stay pixel-identical to the current path.
+
 ## Definition of done (every worker)
 
 - `npx tsc --noEmit` passes for TS; `npx vitest run` passes; `cargo build` and `cargo test` pass for Rust (Windows GNU toolchain: `export PATH="$HOME/scoop/apps/rust-gnu/current/bin:$HOME/scoop/apps/mingw/current/bin:$PATH"`).

@@ -12,7 +12,8 @@ export interface ImportResult {
 }
 
 export interface ExportCell {
-  x: number; y: number; w: number; h: number;       // document units
+  x: number; y: number; w: number; h: number;       // document units, unrotated rect
+  rotation: number;                                  // degrees clockwise about the cell centre (0 = none)
   path: string;                                      // original file
   crop: { zoom: number; offsetX: number; offsetY: number };
 }
