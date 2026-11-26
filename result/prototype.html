@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>tych — collage prototype (offline, photos-first)</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2b7cff; font: 13px system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
+  header, footer { display: flex; gap: 6px; align-items: center; padding: 6px 8px; border-bottom: 1px solid #8884; }
+  footer { border-top: 1px solid #8884; border-bottom: 0; font-size: 12px; opacity: .8; }
+  main { display: grid; grid-template-columns: 200px 1fr 250px; min-height: 0; }
+  button { white-space: nowrap; }
+  #tray { overflow: auto; padding: 8px; border-right: 1px solid #8884; display: flex; flex-wrap: wrap; gap: 6px; align-content: flex-start; }
+  #tray img { width: 86px; height: 86px; object-fit: cover; border: 2px solid transparent; cursor: grab; }
+  #tray img.used { border-color: var(--accent); }
+  #tray img:not(.used) { opacity: .45; }
+  #stage { background: #7773; display: grid; place-items: center; overflow: hidden; position: relative; }
+  #empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; font-size: 16px; opacity: .6; }
+  #inspector { padding: 8px; border-left: 1px solid #8884; overflow: auto; }
+  fieldset { border: 1px solid #8884; margin: 0 0 10px; }
+  legend { font-weight: 600; }
+  label { display: flex; justify-content: space-between; align-items: center; margin: 4px 0; gap: 6px; }
+  input[type=number] { width: 80px; }
+  .hint { font-size: 11px; opacity: .7; }
+</style>
+</head>
+<body>
+<header>
+  <input id="file" type="file" accept="image/*" multiple hidden>
+  <button id="btnImport">Add photos</button>
+  <button id="btnShuffle">Shuffle</button>
+  <button id="btnExport">Export</button>
+  <span class="hint">Drag a photo onto another to swap · double-click a photo to crop (drag = pan, wheel = zoom, Esc = done) · Del removes · click tray thumbnail to include/exclude</span>
+</header>
+<main>
+  <div id="tray"></div>
+  <div id="stage"><canvas id="cv"></canvas><div id="empty">Drop photos anywhere to start</div></div>
+  <div id="inspector">
+    <fieldset><legend>1 · Arrange</legend>
+      <label>Layout <select id="layout">
+        <option value="auto">Auto rows</option>
+        <option value="2x2">Grid 2 × 2</option><option value="1x2">Grid 1 × 2</option><option value="1x3">Strip 1 × 3</option>
+        <option value="2x3">Grid 2 × 3</option><option value="3x3">Grid 3 × 3</option><option value="big">1 big + 2</option>
+      </select></label>
+      <label>Gap <input id="gap" type="number" min="0" value="24"></label>
+      <label>Margin <input id="margin" type="number" min="0" value="48"></label>
+      <label>Background <input id="bg" type="color" value="#ffffff"></label>
+    </fieldset>
+    <fieldset><legend>2 · Frame (optional)</legend>
+      <label>Shape <select id="ratio">
+        <option value="free">Free — fit the photos</option>
+        <option value="1">Square 1:1</option>
+        <option value="1.3333">4:3</option><option value="0.75">3:4</option>
+        <option value="1.5">3:2 (4×6 print)</option><option value="0.6667">2:3</option>
+        <option value="1.7778">16:9</option>
+        <option value="1.4142">A4 landscape</option><option value="0.7071">A4 portrait</option>
+      </select></label>
+      <label>Fit <select id="fit">
+        <option value="fill">Fill frame (trim photos)</option>
+        <option value="pad">Pad (keep photos whole)</option>
+      </select></label>
+    </fieldset>
+    <fieldset><legend>3 · Output (at export)</legend>
+      <label>Long edge <select id="long">
+        <option value="1080">1080 px (social)</option><option value="2048">2048 px (screen)</option>
+        <option value="3000" selected>3000 px (10 in @300dpi)</option><option value="3600">3600 px (12 in @300dpi)</option>
+        <option value="6000">6000 px (20 in @300dpi)</option>
+      </select></label>
+      <label>Format <select id="fmt"><option value="image/png">PNG</option><option value="image/jpeg">JPEG 92%</option></select></label>
+      <div id="outinfo" class="hint"></div>
+    </fieldset>
+    <fieldset><legend>Selection</legend>
+      <div id="sel" class="hint">Nothing selected</div>
+      <label>Crop zoom <input id="zoom" type="number" min="1" max="8" step="0.1" value="1" disabled></label>
+      <button id="btnCrop" disabled>Adjust crop</button>
+      <button id="btnRemove" disabled>Remove</button>
+    </fieldset>
+  </div>
+</main>
+<footer id="status"></footer>
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+// Document space: fixed width W; height H comes from the photos (free) or from the chosen frame shape.
+// Output pixel size is only decided at export (long edge), so nothing upstream depends on it.
+const W = 3000;
+let H = 2250, cells = [], viewScale = 1;
+const S = { layout: 'auto', ratio: 'free', fit: 'fill', gap: 24, margin: 48, bg: '#ffffff',
+            assets: [], items: [], sel: -1, cropMode: false };
+const aspectOf = it => { const im = S.assets[it.a].img; return im.width / im.height; };
+
+// Justified rows: split photos (in order) into k rows; each row's height makes it span the width exactly.
+function justifiedRows(k) {
+  const as = S.items.map(aspectOf), total = as.reduce((a, b) => a + b, 0), target = total / k;
+  const rows = []; let cur = [], acc = 0;
+  as.forEach((a, i) => {
+    cur.push(i); acc += a;
+    const remainingItems = as.length - i - 1, remainingRows = k - rows.length - 1;
+    if (remainingRows > 0 && (acc >= target * (rows.length + 1) - a / 2 || remainingItems === remainingRows)) { rows.push(cur); cur = []; }
+  });
+  if (cur.length) rows.push(cur);
+  const iw = W - 2 * S.margin;
+  return rows.map(r => ({ idx: r, h: (iw - S.gap * (r.length - 1)) / r.reduce((s, i) => s + as[i], 0) }));
+}
+const rowsHeight = rows => rows.reduce((s, r) => s + r.h, 0) + S.gap * (rows.length - 1) + 2 * S.margin;
+
+function layoutAuto() {
+  const n = S.items.length, fixed = S.ratio !== 'free' ? +S.ratio : null;
+  if (!n) { H = fixed ? W / fixed : W * 3 / 4; cells = []; return; }
+  const goal = fixed ? W / fixed : W / (4 / 3);           // free mode just prefers a pleasant ~4:3 overall shape
+  let best = null;
+  for (let k = 1; k <= n; k++) {
+    const rows = justifiedRows(k), d = Math.abs(Math.log(rowsHeight(rows) / goal));
+    if (!best || d < best.d) best = { rows, d };
+  }
+  let rows = best.rows, ch = rowsHeight(rows), s = 1, ox = 0, oy = 0, vy = 1;
+  if (!fixed) H = ch;
+  else {
+    H = W / fixed;
+    if (S.fit === 'fill') vy = (H - 2 * S.margin - S.gap * (rows.length - 1)) / (ch - 2 * S.margin - S.gap * (rows.length - 1));
+    else { s = Math.min(1, H / ch); ox = (W - W * s) / 2; oy = (H - ch * s) / 2; }
+  }
+  cells = []; let y = S.margin;
+  rows.forEach(r => {
+    const rh = r.h * vy; let x = S.margin;
+    r.idx.forEach(i => { const w = aspectOf(S.items[i]) * r.h;
+      cells.push({ x: ox + x * s, y: oy + y * s, w: w * s, h: rh * s, i }); x += w + S.gap; });
+    y += rh + S.gap;
+  });
+}
+function layoutTemplate() {
+  const fixed = S.ratio !== 'free' ? +S.ratio : null;
+  const [r, c] = S.layout === 'big' ? [2, 2] : S.layout.split('x').map(Number);
+  const avgA = S.items.length ? S.items.reduce((s, it) => s + aspectOf(it), 0) / S.items.length : 4 / 3;
+  H = fixed ? W / fixed : W * r / (c * avgA);            // free: frame shaped so cells match the photos' average shape
+  const m = S.margin, g = S.gap, iw = W - 2 * m, ih = H - 2 * m; let rects = [];
+  if (S.layout === 'big') { const lw = (iw - g) * 2 / 3, rw = iw - g - lw, rh = (ih - g) / 2;
+    rects = [{x:m,y:m,w:lw,h:ih},{x:m+lw+g,y:m,w:rw,h:rh},{x:m+lw+g,y:m+rh+g,w:rw,h:rh}]; }
+  else { const cw = (iw - g * (c - 1)) / c, chh = (ih - g * (r - 1)) / r;
+    for (let i = 0; i < r; i++) for (let j = 0; j < c; j++) rects.push({ x: m + j * (cw + g), y: m + i * (chh + g), w: cw, h: chh }); }
+  cells = rects.map((rc, j) => ({ ...rc, i: j < S.items.length ? j : -1 }));
+}
+function relayout() { (S.layout === 'auto' ? layoutAuto : layoutTemplate)(); fit(); draw(); }
+function fit() {
+  const st = $('stage'), pad = 24, dpr = devicePixelRatio || 1;
+  viewScale = Math.min((st.clientWidth - pad * 2) / W, (st.clientHeight - pad * 2) / H);
+  cv.style.width = W * viewScale + 'px'; cv.style.height = H * viewScale + 'px';
+  cv.width = Math.round(W * viewScale * dpr); cv.height = Math.round(H * viewScale * dpr);
+}
+function drawCell(c2d, cell) {
+  const it = S.items[cell.i], img = S.assets[it.a].img, s = Math.max(cell.w / img.width, cell.h / img.height) * it.zoom;
+  const dw = img.width * s, dh = img.height * s, dx = cell.x - (dw - cell.w) * it.ox, dy = cell.y - (dh - cell.h) * it.oy;
+  c2d.save(); c2d.beginPath(); c2d.rect(cell.x, cell.y, cell.w, cell.h); c2d.clip(); c2d.drawImage(img, dx, dy, dw, dh); c2d.restore();
+}
+let drag = null;
+function render(c2d, scale, ui) {
+  c2d.setTransform(scale, 0, 0, scale, 0, 0);
+  c2d.fillStyle = S.bg; c2d.fillRect(0, 0, W, H);
+  cells.forEach(cell => {
+    if (cell.i >= 0) drawCell(c2d, cell);
+    else if (ui) { c2d.fillStyle = '#8882'; c2d.fillRect(cell.x, cell.y, cell.w, cell.h); }
+    if (!ui) return;
+    const isSel = cell.i === S.sel && cell.i >= 0, isDrop = drag && drag.mode === 'swap' && drag.over === cell.i && cell.i !== S.sel;
+    if (isSel || isDrop) {
+      c2d.strokeStyle = '#2b7cff'; c2d.lineWidth = 4 / scale * (devicePixelRatio || 1);
+      c2d.setLineDash(isDrop || S.cropMode ? [12 / scale, 8 / scale] : []);
+      c2d.strokeRect(cell.x, cell.y, cell.w, cell.h); c2d.setLineDash([]);
+    }
+  });
+}
+function draw() { render(ctx, viewScale * (devicePixelRatio || 1), true); updateUI(); }
+function outSize() { const L = +$('long').value, k = L / Math.max(W, H); return [Math.round(W * k), Math.round(H * k)]; }
+function updateUI() {
+  const used = new Set(S.items.map(it => it.a));
+  [...$('tray').children].forEach((el, i) => el.classList.toggle('used', used.has(i)));
+  $('empty').style.display = S.assets.length ? 'none' : '';
+  $('fit').disabled = S.ratio === 'free' || S.layout !== 'auto';
+  const it = S.items[S.sel];
+  $('sel').textContent = it ? `${S.assets[it.a].name}${S.cropMode ? ' — cropping (Esc when done)' : ''}` : 'Nothing selected';
+  ['zoom', 'btnRemove', 'btnCrop'].forEach(id => $(id).disabled = !it);
+  if (it) $('zoom').value = it.zoom.toFixed(1);
+  $('btnCrop').textContent = S.cropMode ? 'Done cropping' : 'Adjust crop';
+  const [ow, oh] = outSize(), shown = cells.filter(c => c.i >= 0).length;
+  $('outinfo').textContent = `${ow} × ${oh} px = ${(ow / 300).toFixed(1)} × ${(oh / 300).toFixed(1)} in @300dpi`;
+  $('status').textContent = `${shown} of ${S.assets.length} photos in collage · shape ${(W / H).toFixed(2)}:1${S.ratio === 'free' ? ' (free)' : ''} · output ${ow}×${oh} px`
+    + (S.layout !== 'auto' && S.items.length > shown ? ` · ${S.items.length - shown} photos don't fit this grid` : '');
+}
+function addFiles(files) {
+  [...files].filter(f => f.type.startsWith('image/')).forEach(f => {
+    const url = URL.createObjectURL(f), img = new Image();
+    img.onload = () => {
+      const a = S.assets.push({ name: f.name, img }) - 1;
+      S.items.push({ a, zoom: 1, ox: .5, oy: .5 });          // photos-first: every new photo goes straight into the collage
+      const t = document.createElement('img'); t.src = url; t.title = f.name + ' (click to include/exclude)'; t.draggable = true;
+      t.ondragstart = e => e.dataTransfer.setData('text/asset', a);
+      t.onclick = () => { const j = S.items.findIndex(it => it.a === a);
+        if (j >= 0) { S.items.splice(j, 1); S.sel = -1; } else S.items.push({ a, zoom: 1, ox: .5, oy: .5 }); relayout(); };
+      $('tray').appendChild(t); relayout();
+    };
+    img.src = url;
+  });
+}
+const toDoc = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / viewScale, y: (e.clientY - r.top) / viewScale }; };
+const hitCell = p => cells.find(c => p.x >= c.x && p.x <= c.x + c.w && p.y >= c.y && p.y <= c.y + c.h);
+
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  const a = e.dataTransfer.getData('text/asset');
+  if (a === '') { if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); return; }
+  const target = hitCell(toDoc(e)); if (!target) return;
+  const from = S.items.findIndex(it => it.a === +a), to = target.i >= 0 ? target.i : S.items.length;
+  const item = from >= 0 ? S.items.splice(from, 1)[0] : { a: +a, zoom: 1, ox: .5, oy: .5 };
+  S.items.splice(Math.min(to, S.items.length), 0, item); S.sel = S.items.indexOf(item); relayout();
+});
+cv.onpointerdown = e => {
+  const c = hitCell(toDoc(e));
+  if (!c || c.i < 0) { S.sel = -1; S.cropMode = false; draw(); return; }
+  if (c.i !== S.sel) S.cropMode = false;
+  S.sel = c.i; const it = S.items[c.i];
+  drag = S.cropMode ? { mode: 'pan', p: toDoc(e), ox: it.ox, oy: it.oy, cell: c } : { mode: 'swap', over: c.i };
+  cv.setPointerCapture(e.pointerId); draw();
+};
+cv.onpointermove = e => {
+  if (!drag) return; const p = toDoc(e);
+  if (drag.mode === 'swap') { const c = hitCell(p); drag.over = c && c.i >= 0 ? c.i : -1; draw(); return; }
+  const c = drag.cell, it = S.items[S.sel], img = S.assets[it.a].img, s = Math.max(c.w / img.width, c.h / img.height) * it.zoom;
+  const ex = img.width * s - c.w, ey = img.height * s - c.h;
+  it.ox = ex > 0 ? Math.min(1, Math.max(0, drag.ox - (p.x - drag.p.x) / ex)) : .5;
+  it.oy = ey > 0 ? Math.min(1, Math.max(0, drag.oy - (p.y - drag.p.y) / ey)) : .5; draw();
+};
+cv.onpointerup = () => {
+  if (drag && drag.mode === 'swap' && drag.over >= 0 && drag.over !== S.sel) {
+    const t = drag.over; [S.items[S.sel], S.items[t]] = [S.items[t], S.items[S.sel]]; S.sel = t; drag = null; relayout(); return;
+  }
+  drag = null; draw();
+};
+cv.ondblclick = () => { if (S.items[S.sel]) { S.cropMode = true; draw(); } };
+cv.onwheel = e => { const c = hitCell(toDoc(e)); if (!c || c.i < 0) return; e.preventDefault();
+  const it = S.items[c.i]; it.zoom = Math.min(8, Math.max(1, it.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1))); S.sel = c.i; draw(); };
+addEventListener('keydown', e => {
+  if (document.activeElement.tagName === 'INPUT') return;
+  if (e.key === 'Escape') { S.cropMode = false; draw(); }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && S.items[S.sel]) { S.items.splice(S.sel, 1); S.sel = -1; S.cropMode = false; relayout(); }
+});
+
+$('btnImport').onclick = () => $('file').click();
+$('file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
+$('btnShuffle').onclick = () => { for (let i = S.items.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [S.items[i], S.items[j]] = [S.items[j], S.items[i]]; } S.sel = -1; relayout(); };
+['gap', 'margin'].forEach(k => $(k).oninput = e => { const v = +e.target.value; if (v >= 0) { S[k] = v; relayout(); } });
+$('bg').oninput = e => { S.bg = e.target.value; draw(); };
+$('layout').onchange = e => { S.layout = e.target.value; relayout(); };
+$('ratio').onchange = e => { S.ratio = e.target.value; relayout(); };
+$('fit').onchange = e => { S.fit = e.target.value; relayout(); };
+$('long').onchange = () => updateUI();
+$('zoom').oninput = e => { const it = S.items[S.sel]; if (it) { it.zoom = Math.max(1, +e.target.value || 1); render(ctx, viewScale * (devicePixelRatio || 1), true); } };
+$('btnCrop').onclick = () => { S.cropMode = !S.cropMode; draw(); };
+$('btnRemove').onclick = () => { S.items.splice(S.sel, 1); S.sel = -1; S.cropMode = false; relayout(); };
+$('btnExport').onclick = () => {
+  const [ow, oh] = outSize(), off = document.createElement('canvas'); off.width = ow; off.height = oh;
+  render(off.getContext('2d'), ow / W, false);
+  const type = $('fmt').value;
+  off.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+    a.download = 'collage.' + (type === 'image/png' ? 'png' : 'jpg'); a.click(); }, type, 0.92);
+};
+addEventListener('resize', () => { fit(); draw(); });
+relayout();
+</script>
+</body>
+</html>
