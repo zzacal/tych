@@ -1,7 +1,17 @@
 # tych — local collage builder
 
-Drop photos, get a collage. Arrange, frame, crop if you want; pick the output size at export.
-Fully offline. Windows / macOS / Linux via Tauri 2.
+Drop photos, get a collage instantly, then arrange it however you want. Fully offline.
+Windows / macOS / Linux via Tauri 2.
+
+What you can do:
+- Freeform canvas: move, resize, rotate (15° snaps, Shift = free) with snapping guides; marquee + Shift/Ctrl multi-select
+- Photos (same photo usable many times), text, rectangles, ellipses
+- Per item: border, corner radius, drop shadow, opacity; photos: crop pan/zoom, flip, brightness/contrast/saturation, B&W,
+  replace, relink, "make background"
+- Layers panel (reorder, hide, lock), align / distribute, duplicate, copy/paste, z-order
+- Arrange (one click, undoable): auto rows or grid templates, for all photos or the selection
+- Canvas shape presets or custom ratio, background colour, fit canvas to content
+- Export PNG / JPEG / WebP at any size, rendered from the original files (Rust); save/open projects; undo/redo everything
 
 Design & research: `result/` (tech stack, UI design, original prototype). Module contracts: `CONTRACT.md`.
 
