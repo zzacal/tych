@@ -16,6 +16,9 @@ pub struct AssetInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    /// EXIF DateTimeOriginal (fallback DateTime) as ISO 8601 local time, e.g. "2024-07-14T18:03:22".
+    #[serde(rename = "takenAt", skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -27,17 +30,61 @@ pub struct ImportResult {
     pub error: Option<String>,
 }
 
-/// EXIF orientation (1..=8) of a file; 1 when absent or unreadable.
-pub fn read_orientation(path: &Path) -> u32 {
-    let Ok(file) = File::open(path) else { return 1 };
-    let mut reader = BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
-        return 1;
-    };
+fn read_exif(path: &Path) -> Option<exif::Exif> {
+    let file = File::open(path).ok()?;
+    exif::Reader::new()
+        .read_from_container(&mut BufReader::new(file))
+        .ok()
+}
+
+fn exif_orientation(exif: &exif::Exif) -> u32 {
     exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|f| f.value.get_uint(0))
         .filter(|o| (1..=8).contains(o))
         .unwrap_or(1)
+}
+
+/// EXIF DateTimeOriginal, else DateTime, as "YYYY-MM-DDTHH:MM:SS". None when absent or malformed.
+fn exif_taken_at(exif: &exif::Exif) -> Option<String> {
+    [exif::Tag::DateTimeOriginal, exif::Tag::DateTime]
+        .iter()
+        .find_map(|&tag| {
+            let f = exif.get_field(tag, exif::In::PRIMARY)?;
+            let exif::Value::Ascii(v) = &f.value else {
+                return None;
+            };
+            let dt = exif::DateTime::from_ascii(v.first()?).ok()?;
+            let valid = dt.year > 0
+                && (1..=12).contains(&dt.month)
+                && (1..=31).contains(&dt.day)
+                && dt.hour < 24
+                && dt.minute < 60
+                && dt.second < 61;
+            valid.then(|| {
+                format!(
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                    dt.year,
+                    dt.month,
+                    dt.day,
+                    dt.hour,
+                    dt.minute,
+                    dt.second.min(59)
+                )
+            })
+        })
+}
+
+/// EXIF orientation (1..=8) of a file; 1 when absent or unreadable.
+pub fn read_orientation(path: &Path) -> u32 {
+    read_exif(path).map(|e| exif_orientation(&e)).unwrap_or(1)
+}
+
+/// (orientation, takenAt) from one EXIF read (container header only, no image decode).
+pub fn read_exif_meta(path: &Path) -> (u32, Option<String>) {
+    match read_exif(path) {
+        Some(e) => (exif_orientation(&e), exif_taken_at(&e)),
+        None => (1, None),
+    }
 }
 
 /// Dimensions after applying an EXIF orientation (5..=8 swap width and height).
@@ -91,7 +138,7 @@ pub fn jpeg_header_dims<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
         }
         match code {
             0x01 | 0xD0..=0xD7 => continue, // standalone markers
-            0xD9 | 0xDA => return None,      // EOI / SOS before any SOF
+            0xD9 | 0xDA => return None,     // EOI / SOS before any SOF
             _ => {}
         }
         r.read_exact(&mut b).ok()?;
@@ -130,12 +177,14 @@ pub fn probe(path: &str) -> Result<AssetInfo, String> {
             .into_dimensions()
             .map_err(|e| format!("Not a supported image ({}): {e}", file_name(p)))?,
     };
-    let (width, height) = oriented_dims(w, h, read_orientation(p));
+    let (orientation, taken_at) = read_exif_meta(p);
+    let (width, height) = oriented_dims(w, h, orientation);
     Ok(AssetInfo {
         path: path.to_string(),
         name: file_name(p),
         width,
         height,
+        taken_at,
     })
 }
 
@@ -418,6 +467,142 @@ pub(crate) mod tests {
         out.extend_from_slice(&payload);
         out.extend_from_slice(&jpg[2..]); // skip original SOI
         out
+    }
+
+    /// JPEG with an EXIF APP1 built from IFD0 entries plus an optional Exif sub-IFD (DateTimeOriginal).
+    /// `datetime` goes into IFD0 DateTime (0x0132), `original` into ExifIFD DateTimeOriginal (0x9003).
+    pub(crate) fn jpeg_with_exif_dates(
+        w: u32,
+        h: u32,
+        orientation: Option<u16>,
+        datetime: Option<&str>,
+        original: Option<&str>,
+    ) -> Vec<u8> {
+        let img = RgbImage::from_pixel(w, h, Rgb([10, 200, 10]));
+        let mut jpg = Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90)
+            .encode_image(&img)
+            .unwrap();
+        let jpg = jpg.into_inner();
+        let ascii = |s: &str| {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            v
+        };
+        // (tag, type, count, value bytes) — values > 4 bytes go to a data area after the IFDs.
+        let mut ifd0: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
+        if let Some(o) = orientation {
+            ifd0.push((0x0112, 3, 1, o.to_be_bytes().to_vec()));
+        }
+        if let Some(d) = datetime {
+            ifd0.push((0x0132, 2, d.len() as u32 + 1, ascii(d)));
+        }
+        let exif_ifd: Vec<(u16, u16, u32, Vec<u8>)> = original
+            .map(|d| vec![(0x9003, 2, d.len() as u32 + 1, ascii(d))])
+            .unwrap_or_default();
+        if !exif_ifd.is_empty() {
+            ifd0.push((0x8769, 4, 1, vec![0; 4])); // patched below
+        }
+        let ifd_len = |n: usize| 2 + 12 * n + 4;
+        let ifd0_off = 8usize;
+        let exif_off = ifd0_off + ifd_len(ifd0.len());
+        let mut data_off = exif_off
+            + if exif_ifd.is_empty() {
+                0
+            } else {
+                ifd_len(exif_ifd.len())
+            };
+        if let Some(e) = ifd0.iter_mut().find(|e| e.0 == 0x8769) {
+            e.3 = (exif_off as u32).to_be_bytes().to_vec();
+        }
+        let mut tiff: Vec<u8> = b"MM\0\x2a\0\0\0\x08".to_vec();
+        let mut data: Vec<u8> = Vec::new();
+        for ifd in [&ifd0, &exif_ifd] {
+            if ifd.is_empty() {
+                continue;
+            }
+            tiff.extend_from_slice(&(ifd.len() as u16).to_be_bytes());
+            for (tag, ty, count, val) in ifd.iter() {
+                tiff.extend_from_slice(&tag.to_be_bytes());
+                tiff.extend_from_slice(&ty.to_be_bytes());
+                tiff.extend_from_slice(&count.to_be_bytes());
+                if val.len() <= 4 {
+                    let mut v = val.clone();
+                    v.resize(4, 0);
+                    tiff.extend_from_slice(&v);
+                } else {
+                    tiff.extend_from_slice(&(data_off as u32).to_be_bytes());
+                    data.extend_from_slice(val);
+                    data_off += val.len();
+                }
+            }
+            tiff.extend_from_slice(&[0, 0, 0, 0]); // next IFD
+        }
+        tiff.extend_from_slice(&data);
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        let len = (payload.len() + 2) as u16;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpg[2..]);
+        out
+    }
+
+    #[test]
+    fn import_reads_exif_capture_date() {
+        let dir = temp_dir("takenat");
+        let both = dir.join("both.jpg");
+        std::fs::write(
+            &both,
+            jpeg_with_exif_dates(
+                40,
+                24,
+                Some(6),
+                Some("2025:01:02 03:04:05"),
+                Some("2024:07:14 18:03:22"),
+            ),
+        )
+        .unwrap();
+        let only_dt = dir.join("dt.jpg");
+        std::fs::write(
+            &only_dt,
+            jpeg_with_exif_dates(40, 24, None, Some("2023:12:31 23:59:58"), None),
+        )
+        .unwrap();
+        let bad = dir.join("bad.jpg");
+        std::fs::write(
+            &bad,
+            jpeg_with_exif_dates(40, 24, Some(1), Some("    :  :     :  :  "), None),
+        )
+        .unwrap();
+        let none = dir.join("none.jpg");
+        std::fs::write(&none, jpeg_with_orientation(40, 24, 1)).unwrap();
+        let png = dir.join("p.png");
+        RgbImage::from_pixel(4, 4, Rgb([1, 2, 3]))
+            .save(&png)
+            .unwrap();
+
+        let res = import_images(
+            [&both, &only_dt, &bad, &none, &png]
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        );
+        let a = |i: usize| res[i].asset.clone().unwrap();
+        // DateTimeOriginal wins over DateTime; orientation still read from the same EXIF block.
+        assert_eq!(a(0).taken_at.as_deref(), Some("2024-07-14T18:03:22"));
+        assert_eq!((a(0).width, a(0).height), (24, 40));
+        assert_eq!(a(1).taken_at.as_deref(), Some("2023-12-31T23:59:58"));
+        assert_eq!(a(2).taken_at, None, "blank EXIF date");
+        assert_eq!(a(3).taken_at, None, "EXIF without dates");
+        assert_eq!(a(4).taken_at, None, "PNG without EXIF");
+        // Serialised as camelCase `takenAt`, omitted when absent.
+        let j = serde_json::to_value(&res[0]).unwrap();
+        assert_eq!(j["asset"]["takenAt"], "2024-07-14T18:03:22");
+        let j = serde_json::to_value(&res[3]).unwrap();
+        assert!(j["asset"].get("takenAt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod autosave;
 mod export;
 mod imaging;
 mod project;
@@ -63,6 +64,46 @@ mod commands {
             .map_err(join_err)?
     }
 
+    fn autosave_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+        app.path()
+            .app_data_dir()
+            .map_err(|e| format!("No app data folder: {e}"))
+    }
+
+    /// `autosave({ data })` with the frontend's `AutosaveData {savedAt, projectPath, project}`, or
+    /// `autosave({ project })` with a bare project. Writes app_data_dir/autosave.tych.json atomically.
+    #[tauri::command]
+    pub async fn autosave(
+        app: tauri::AppHandle,
+        data: Option<serde_json::Value>,
+        project: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        let input = data
+            .or(project)
+            .ok_or_else(|| "autosave: missing `data` or `project`".to_string())?;
+        let dir = autosave_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || crate::autosave::write_autosave(&dir, input))
+            .await
+            .map_err(join_err)?
+    }
+
+    /// `{ project, savedAt, ... }` or null.
+    #[tauri::command]
+    pub async fn load_autosave(app: tauri::AppHandle) -> Result<Option<serde_json::Value>, String> {
+        let dir = autosave_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || crate::autosave::read_autosave(&dir))
+            .await
+            .map_err(join_err)
+    }
+
+    #[tauri::command]
+    pub async fn clear_autosave(app: tauri::AppHandle) -> Result<(), String> {
+        let dir = autosave_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || crate::autosave::clear_autosave(&dir))
+            .await
+            .map_err(join_err)?
+    }
+
     #[tauri::command]
     pub async fn load_project(path: String) -> Result<serde_json::Value, String> {
         tauri::async_runtime::spawn_blocking(move || crate::project::load_project(&path))
@@ -81,7 +122,10 @@ pub fn run() {
             commands::get_preview,
             commands::export_collage,
             commands::save_project,
-            commands::load_project
+            commands::load_project,
+            commands::autosave,
+            commands::load_autosave,
+            commands::clear_autosave
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

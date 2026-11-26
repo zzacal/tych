@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use image::buffer::ConvertBuffer;
-use image::{DynamicImage, Rgba, RgbaImage, RgbImage, imageops::FilterType};
+use image::{DynamicImage, RgbImage, Rgba, RgbaImage, imageops::FilterType};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,17 @@ impl Default for Style {
     }
 }
 
+/// How a photo fills its frame (`PhotoFit` in src/model.ts).
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PhotoFit {
+    /// Scale to cover the frame (crop the overflow).
+    #[default]
+    Cover,
+    /// Scale to fit inside the frame (letterbox; the frame area outside the photo stays transparent).
+    Contain,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPhoto {
@@ -127,6 +138,8 @@ pub struct ExportPhoto {
     pub path: String,
     #[serde(default)]
     pub crop: CropSpec,
+    #[serde(default)]
+    pub fit: PhotoFit,
     #[serde(default)]
     pub adjust: Adjust,
     #[serde(default)]
@@ -160,6 +173,35 @@ pub enum ExportFormat {
     Webp,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    /// Scale to cover the whole export region, centred.
+    #[default]
+    Cover,
+    /// Repeat from the region's top-left at `tileSize` doc units wide (height by the photo's aspect).
+    Tile,
+}
+
+/// Photo drawn over `background` and under every layer, covering the whole output.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundImageSpec {
+    pub path: String,
+    #[serde(default)]
+    pub mode: BackgroundMode,
+    /// Gaussian blur, doc units; sigma = blur / 2 (same convention as the shadow).
+    #[serde(default)]
+    pub blur: f64,
+    /// Tile width in doc units (tile mode).
+    #[serde(default = "default_tile_size")]
+    pub tile_size: f64,
+}
+
+fn default_tile_size() -> f64 {
+    600.0
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
@@ -171,6 +213,11 @@ pub struct ExportRequest {
     pub quality: u8,
     pub out_path: String,
     pub layers: Vec<ExportLayer>,
+    #[serde(default)]
+    pub background_image: Option<BackgroundImageSpec>,
+    /// Put the rendered image on the system clipboard (also writes `out_path` when it is non-empty).
+    #[serde(default)]
+    pub to_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -199,9 +246,27 @@ pub struct Rect {
 // Shared maths (same as src/model.ts)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Same maths as `photoPlacement()` in src/model.ts: rect of the WHOLE image.
+/// Same maths as `photoPlacement()` in src/model.ts (fit = cover): rect of the WHOLE image.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn photo_placement(cell: Rect, img_w: f64, img_h: f64, crop: CropSpec) -> Rect {
-    let s = (cell.w / img_w).max(cell.h / img_h) * crop.zoom.max(1.0);
+    photo_placement_fit(cell, img_w, img_h, crop, PhotoFit::Cover)
+}
+
+/// `photoPlacement(frame, w, h, crop, fit)`: cover = max scale, contain = min scale; the same offset formula
+/// positions the letterbox (offset 0.5 = centred).
+pub fn photo_placement_fit(
+    cell: Rect,
+    img_w: f64,
+    img_h: f64,
+    crop: CropSpec,
+    fit: PhotoFit,
+) -> Rect {
+    let (sx, sy) = (cell.w / img_w, cell.h / img_h);
+    let base = match fit {
+        PhotoFit::Cover => sx.max(sy),
+        PhotoFit::Contain => sx.min(sy),
+    };
+    let s = base * crop.zoom.max(1.0);
     let (w, h) = (img_w * s, img_h * s);
     Rect {
         x: cell.x - (w - cell.w) * crop.offset_x,
@@ -308,6 +373,7 @@ fn render_photo_content(
     img: &DynamicImage,
     c: Rect,
     crop: CropSpec,
+    fit: PhotoFit,
     flip_x: bool,
     flip_y: bool,
     bound_w: u32,
@@ -318,7 +384,7 @@ fn render_photo_content(
     if iwu == 0 || ihu == 0 || !(c.w > 0.0 && c.h > 0.0) {
         return None;
     }
-    let p = photo_placement(c, iw, ih, crop);
+    let p = photo_placement_fit(c, iw, ih, crop, fit);
     // Destination: frame ∩ photo ∩ bounds, snapped to whole pixels.
     let dx0 = c.x.max(p.x).round().max(0.0) as i64;
     let dy0 = c.y.max(p.y).round().max(0.0) as i64;
@@ -412,12 +478,18 @@ fn apply_effects(tile: &mut RgbaImage, ox: f64, oy: f64, e: &Effects) {
                 let d = rrect_sdf(ox + i as f64 + 0.5, py, e.fw, e.fh, e.radius);
                 if e.border > 0.0 {
                     // `inside` = coverage of the inner (photo) area; the rest of the frame is border.
+                    // Blend in premultiplied space: identical to a plain lerp for opaque photo pixels, and correct
+                    // over transparent ones (contain letterbox), where the border must keep its own colour.
                     let inside = cov(d + e.border);
                     let [br, bg, bb] = e.border_rgb;
-                    r = br + (r - br) * inside;
-                    g = bg + (g - bg) * inside;
-                    b = bb + (b - bb) * inside;
-                    a = 1.0 + (a - 1.0) * inside;
+                    let (wb, wp) = (1.0 - inside, a * inside);
+                    let na = wb + wp;
+                    if na > 0.0 {
+                        r = (br * wb + r * wp) / na;
+                        g = (bg * wb + g * wp) / na;
+                        b = (bb * wb + b * wp) / na;
+                    }
+                    a = na;
                 }
                 if e.radius > 0.0 {
                     a *= cov(d);
@@ -457,7 +529,8 @@ fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
     let wl = wl.max(1);
     let wu = wl + 2;
     let wlf = wl as f64;
-    let m = ((12.0 * sigma * sigma - nf * wlf * wlf - 4.0 * nf * wlf - 3.0 * nf) / (-4.0 * wlf - 4.0))
+    let m = ((12.0 * sigma * sigma - nf * wlf * wlf - 4.0 * nf * wlf - 3.0 * nf)
+        / (-4.0 * wlf - 4.0))
         .round() as i64;
     (0..n as i64)
         .map(|i| (((if i < m { wl } else { wu }) - 1) / 2) as usize)
@@ -514,7 +587,11 @@ fn gaussian_blur(buf: &mut Vec<f32>, w: usize, h: usize, sigma: f64) {
 }
 
 fn build_shadow(fw: f64, fh: f64, radius: f64, sigma: f64, alpha: f64, rgb: [u8; 3]) -> ShadowBuf {
-    let pad = if sigma >= 0.3 { (3.0 * sigma).ceil() as i64 + 2 } else { 1 };
+    let pad = if sigma >= 0.3 {
+        (3.0 * sigma).ceil() as i64 + 2
+    } else {
+        1
+    };
     let w = (fw.ceil() as i64 + 2 * pad).max(1) as usize;
     let h = (fh.ceil() as i64 + 2 * pad).max(1) as usize;
     let (ox, oy) = (-pad as f64, -pad as f64);
@@ -608,9 +685,15 @@ fn composite<S: Texels>(canvas: &mut RgbaImage, src: &S, ox: f64, oy: f64, pl: &
         pl.forward(ox + sw as f64, oy + sh as f64),
     ];
     let minx = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-    let maxx = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let maxx = corners
+        .iter()
+        .map(|c| c.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     let miny = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-    let maxy = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    let maxy = corners
+        .iter()
+        .map(|c| c.1)
+        .fold(f64::NEG_INFINITY, f64::max);
     if !(minx.is_finite() && maxx.is_finite() && miny.is_finite() && maxy.is_finite()) {
         return;
     }
@@ -803,7 +886,10 @@ fn prepare_photo(
         let sigma = finite_or(sh.blur, 0.0).max(0.0) / 2.0 * k;
         let buf = build_shadow(c.w, c.h, radius, sigma, shadow_alpha, rgb);
         let spl = Placement {
-            t: (finite_or(sh.offset_x, 0.0) * k, finite_or(sh.offset_y, 0.0) * k),
+            t: (
+                finite_or(sh.offset_x, 0.0) * k,
+                finite_or(sh.offset_y, 0.0) * k,
+            ),
             ..pl
         };
         Some((buf, spl))
@@ -812,8 +898,21 @@ fn prepare_photo(
     };
 
     let (fx, fy) = (p.adjust.flip_x, p.adjust.flip_y);
+    // Contain + border: the photo does not cover the frame, so the tile must span the whole frame for the border
+    // ring to be drawn around the (transparent) letterbox bars.
+    let full_frame = p.fit == PhotoFit::Contain && border > 0.0;
     let tile = if !rotated {
-        render_photo_content(img, c, crop, fx, fy, out_w, out_h).map(|(dx, dy, mut t)| {
+        let content = render_photo_content(img, c, crop, p.fit, fx, fy, out_w, out_h);
+        let content = if full_frame {
+            let x0 = c.x.round().max(0.0) as i64;
+            let y0 = c.y.round().max(0.0) as i64;
+            let x1 = ((c.x + c.w).round() as i64).min(out_w as i64);
+            let y1 = ((c.y + c.h).round() as i64).min(out_h as i64);
+            frame_sized(content, x0, y0, x1, y1)
+        } else {
+            content
+        };
+        content.map(|(dx, dy, mut t)| {
             apply_effects(&mut t, dx as f64 - c.x, dy as f64 - c.y, &eff);
             PhotoTile::Blit {
                 x: dx as i64,
@@ -830,7 +929,13 @@ fn prepare_photo(
             h: c.h,
         };
         let (tw, th) = (c.w.ceil() as u32, c.h.ceil() as u32);
-        render_photo_content(img, local, crop, fx, fy, tw, th).map(|(dx, dy, mut t)| {
+        let content = render_photo_content(img, local, crop, p.fit, fx, fy, tw, th);
+        let content = if full_frame {
+            frame_sized(content, 0, 0, tw as i64, th as i64)
+        } else {
+            content
+        };
+        content.map(|(dx, dy, mut t)| {
             apply_effects(&mut t, dx as f64, dy as f64, &eff);
             PhotoTile::Rotated {
                 img: t,
@@ -843,8 +948,26 @@ fn prepare_photo(
     Ok(Prepared::Photo { shadow, tile })
 }
 
+/// Transparent tile spanning [x0,x1)×[y0,y1) with the photo content (if any) copied in at its position.
+fn frame_sized(
+    content: Option<(u32, u32, RgbaImage)>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+) -> Option<(u32, u32, RgbaImage)> {
+    if x1 <= x0 || y1 <= y0 || x0 < 0 || y0 < 0 {
+        return content;
+    }
+    let mut out = RgbaImage::new((x1 - x0) as u32, (y1 - y0) as u32);
+    if let Some((dx, dy, t)) = content {
+        image::imageops::replace(&mut out, &t, dx as i64 - x0, dy as i64 - y0);
+    }
+    Some((x0 as u32, y0 as u32, out))
+}
+
 /// Resize straight-alpha RGBA via premultiplied alpha (avoids dark fringes around transparent pixels).
-fn resize_premultiplied(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+fn resize_premultiplied(img: &RgbaImage, w: u32, h: u32, filter: FilterType) -> RgbaImage {
     let mut pre = img.clone();
     for p in pre.pixels_mut() {
         let a = p[3] as u32;
@@ -852,7 +975,7 @@ fn resize_premultiplied(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
             p[k] = ((p[k] as u32 * a + 127) / 255) as u8;
         }
     }
-    let mut out = image::imageops::resize(&pre, w, h, FilterType::Lanczos3);
+    let mut out = image::imageops::resize(&pre, w, h, filter);
     for p in out.pixels_mut() {
         let a = p[3] as u32;
         if a == 0 {
@@ -885,7 +1008,7 @@ fn prepare_raster(r: &ExportRaster, k: f64) -> Result<Prepared, String> {
     let (tw, th) = ((tw.round() as u32).max(1), (th.round() as u32).max(1));
     let (iw, ih) = img.dimensions();
     let img = if (iw as i64 - tw as i64).abs() > 1 || (ih as i64 - th as i64).abs() > 1 {
-        resize_premultiplied(&img, tw, th)
+        resize_premultiplied(&img, tw, th, FilterType::Lanczos3)
     } else {
         img
     };
@@ -896,6 +1019,148 @@ fn prepare_raster(r: &ExportRaster, k: f64) -> Result<Prepared, String> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Background image
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Gaussian blur of a straight-alpha RGBA image (premultiplied while blurring; one channel plane at a time to keep
+/// memory down). Zero outside the image — callers pad by 3σ.
+fn blur_rgba(img: &mut RgbaImage, sigma: f64) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if sigma < 0.3 || w == 0 || h == 0 {
+        return;
+    }
+    let opaque = img.pixels().all(|p| p[3] == 255);
+    if !opaque {
+        for p in img.pixels_mut() {
+            let a = p[3] as u32;
+            for k in 0..3 {
+                p[k] = ((p[k] as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    for ch in 0..(if opaque { 3 } else { 4 }) {
+        let mut plane: Vec<f32> = img.as_raw().chunks_exact(4).map(|p| p[ch] as f32).collect();
+        gaussian_blur(&mut plane, w, h, sigma);
+        let buf: &mut [u8] = img;
+        buf.par_chunks_mut(4 * 1024)
+            .zip(plane.par_chunks(1024))
+            .for_each(|(px, vals)| {
+                for (p, v) in px.chunks_exact_mut(4).zip(vals) {
+                    p[ch] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            });
+    }
+    if !opaque {
+        unpremultiply(img);
+    }
+}
+
+/// The frame background photo at output size (`out_w`×`out_h`, straight alpha). cover = scale to cover the region,
+/// centred; tile = repeat from the region's top-left, `tileSize` doc units wide. Blur sigma = blur/2 × k; the source is
+/// drawn 3σ larger on every side (no faded edges) and, for sigma > 2 px, at a reduced scale (blur cost and memory
+/// independent of the output size), then scaled back up.
+fn render_background(
+    img: &DynamicImage,
+    bg: &BackgroundImageSpec,
+    k: f64,
+    out_w: u32,
+    out_h: u32,
+) -> RgbaImage {
+    let (iw, ih) = (img.width(), img.height());
+    if iw == 0 || ih == 0 {
+        return RgbaImage::new(out_w, out_h);
+    }
+    let sigma = finite_or(bg.blur, 0.0).max(0.0) / 2.0 * k;
+    let pad = if sigma >= 0.3 {
+        (3.0 * sigma).ceil() as u32
+    } else {
+        0
+    };
+    let (pw, ph) = (out_w + 2 * pad, out_h + 2 * pad);
+    let d = if sigma > 2.0 { sigma / 2.0 } else { 1.0 };
+    let sw = ((pw as f64 / d).ceil() as u32).clamp(1, pw);
+    let sh = ((ph as f64 / d).ceil() as u32).clamp(1, ph);
+    let (sx, sy) = (sw as f64 / pw as f64, sh as f64 / ph as f64);
+    let mut src = RgbaImage::new(sw, sh);
+    let cover = CropSpec::default();
+    match bg.mode {
+        BackgroundMode::Cover => {
+            let r = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            };
+            if let Some((dx, dy, t)) =
+                render_photo_content(img, r, cover, PhotoFit::Cover, false, false, sw, sh)
+            {
+                image::imageops::replace(&mut src, &t, dx as i64, dy as i64);
+            }
+        }
+        BackgroundMode::Tile => {
+            let tile_doc = finite_or(bg.tile_size, default_tile_size()).max(1e-3);
+            let tw = ((tile_doc * k * sx).round() as i64).max(1);
+            let th = ((tile_doc * k * sx * ih as f64 / iw as f64).round() as i64).max(1);
+            // Region origin in source px; tiles start there and repeat in both directions.
+            let (ox, oy) = (
+                (pad as f64 * sx).round() as i64,
+                (pad as f64 * sy).round() as i64,
+            );
+            let x_start = ox - (ox + tw - 1) / tw * tw;
+            let y_start = oy - (oy + th - 1) / th * th;
+            // Small tiles: resize once and repeat. Tiles larger than the output: render only the visible part.
+            let once = (tw as u64 * th as u64) <= (sw as u64 * sh as u64);
+            let resized = once.then(|| {
+                img.resize_exact(tw as u32, th as u32, FilterType::Lanczos3)
+                    .to_rgba8()
+            });
+            let mut y = y_start;
+            while y < sh as i64 {
+                let mut x = x_start;
+                while x < sw as i64 {
+                    match &resized {
+                        Some(t) => image::imageops::replace(&mut src, t, x, y),
+                        None => {
+                            let r = Rect {
+                                x: x as f64,
+                                y: y as f64,
+                                w: tw as f64,
+                                h: th as f64,
+                            };
+                            if let Some((dx, dy, t)) = render_photo_content(
+                                img,
+                                r,
+                                cover,
+                                PhotoFit::Cover,
+                                false,
+                                false,
+                                sw,
+                                sh,
+                            ) {
+                                image::imageops::replace(&mut src, &t, dx as i64, dy as i64);
+                            }
+                        }
+                    }
+                    x += tw;
+                }
+                y += th;
+            }
+        }
+    }
+    blur_rgba(&mut src, sigma * sx);
+    let full = if (sw, sh) == (pw, ph) {
+        src
+    } else {
+        resize_premultiplied(&src, pw, ph, FilterType::Triangle)
+    };
+    if pad == 0 {
+        full
+    } else {
+        image::imageops::crop_imm(&full, pad, pad, out_w, out_h).to_image()
+    }
+}
+
 type Slot = (Mutex<Option<Arc<DynamicImage>>>, AtomicUsize);
 
 /// Decoded originals: one decode per distinct path, dropped after the last layer using it.
@@ -904,12 +1169,20 @@ struct SourceCache {
 }
 
 impl SourceCache {
-    fn new(layers: &[ExportLayer]) -> Self {
+    /// `extra`: further users of a path (the background image).
+    fn new(layers: &[ExportLayer], extra: Option<&str>) -> Self {
         let mut entries: HashMap<String, Slot> = HashMap::new();
-        for l in layers {
-            if let ExportLayer::Photo(p) = l {
+        let paths = layers
+            .iter()
+            .filter_map(|l| match l {
+                ExportLayer::Photo(p) => Some(p.path.as_str()),
+                _ => None,
+            })
+            .chain(extra);
+        for path in paths {
+            {
                 entries
-                    .entry(p.path.clone())
+                    .entry(path.to_string())
                     .or_insert_with(|| (Mutex::new(None), AtomicUsize::new(0)))
                     .1
                     .fetch_add(1, Ordering::Relaxed);
@@ -977,27 +1250,42 @@ where
     let total = req.layers.len();
     progress(0, total);
     let done = AtomicUsize::new(0);
-    let cache = SourceCache::new(&req.layers);
+    let bg_spec = req
+        .background_image
+        .as_ref()
+        .filter(|b| !b.path.trim().is_empty());
+    let cache = SourceCache::new(&req.layers, bg_spec.map(|b| b.path.as_str()));
 
-    let prepared: Vec<Prepared> = req
-        .layers
-        .par_iter()
-        .map(|layer| {
-            let res = match layer {
-                ExportLayer::Photo(p) => {
-                    let res = cache
-                        .get(&p.path)
-                        .and_then(|img| prepare_photo(&img, p, k, out_w, out_h));
-                    cache.release(&p.path);
-                    res
-                }
-                ExportLayer::Raster(r) => prepare_raster(r, k),
-            }?;
-            let n = done.fetch_add(1, Ordering::SeqCst) + 1;
-            progress(n, total);
-            Ok(res)
-        })
-        .collect::<Result<_, String>>()?;
+    let prepare_bg = || -> Result<Option<RgbaImage>, String> {
+        let Some(b) = bg_spec else { return Ok(None) };
+        let res = cache
+            .get(&b.path)
+            .map(|img| render_background(&img, b, k, out_w, out_h));
+        cache.release(&b.path);
+        res.map(Some)
+    };
+    let prepare_layers = || -> Result<Vec<Prepared>, String> {
+        req.layers
+            .par_iter()
+            .map(|layer| {
+                let res = match layer {
+                    ExportLayer::Photo(p) => {
+                        let res = cache
+                            .get(&p.path)
+                            .and_then(|img| prepare_photo(&img, p, k, out_w, out_h));
+                        cache.release(&p.path);
+                        res
+                    }
+                    ExportLayer::Raster(r) => prepare_raster(r, k),
+                }?;
+                let n = done.fetch_add(1, Ordering::SeqCst) + 1;
+                progress(n, total);
+                Ok(res)
+            })
+            .collect::<Result<_, String>>()
+    };
+    let (bg_layer, prepared) = rayon::join(prepare_bg, prepare_layers);
+    let (bg_layer, prepared) = (bg_layer?, prepared?);
 
     // The canvas is kept premultiplied while compositing (identical to straight alpha when the background is opaque).
     let bg = match background {
@@ -1005,6 +1293,9 @@ where
         None => Rgba([0, 0, 0, 0]),
     };
     let mut canvas = RgbaImage::from_pixel(out_w, out_h, bg);
+    if let Some(b) = &bg_layer {
+        blit(&mut canvas, b, 0, 0);
+    }
     for p in &prepared {
         match p {
             Prepared::Empty => {}
@@ -1062,7 +1353,12 @@ pub fn encode_to_file(
             rgb.write_to(&mut w, image::ImageFormat::Png)
         }
         ExportFormat::Webp if has_alpha => image::codecs::webp::WebPEncoder::new_lossless(&mut w)
-            .encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8),
+            .encode(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            ),
         ExportFormat::Webp => {
             let rgb: RgbImage = img.convert();
             image::codecs::webp::WebPEncoder::new_lossless(&mut w).encode(
@@ -1079,18 +1375,61 @@ pub fn encode_to_file(
         .map_err(|e| format!("Cannot write {}: {e}", out.display()))
 }
 
-/// Render + write; used by the Tauri command inside spawn_blocking.
+/// Put a straight-alpha RGBA image on the system clipboard.
+#[cfg(not(test))]
+pub fn copy_to_clipboard(img: &RgbaImage) -> Result<(), String> {
+    let mut cb =
+        arboard::Clipboard::new().map_err(|e| format!("Cannot open the clipboard: {e}"))?;
+    cb.set_image(arboard::ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: std::borrow::Cow::Borrowed(img.as_raw()),
+    })
+    .map_err(|e| format!("Cannot copy the image to the clipboard: {e}"))
+}
+
+/// Unit tests never touch the real clipboard (use `export_with` with a fake sink).
+#[cfg(test)]
+pub fn copy_to_clipboard(_img: &RgbaImage) -> Result<(), String> {
+    Err("System clipboard is not available in unit tests".into())
+}
+
+/// Render + write (and/or copy to the system clipboard); used by the Tauri command inside spawn_blocking.
 pub fn export<F>(req: &ExportRequest, progress: F) -> Result<ExportResult, String>
 where
     F: Fn(usize, usize) + Sync,
 {
-    if req.out_path.trim().is_empty() {
+    export_with(req, progress, copy_to_clipboard)
+}
+
+/// `export` with an injectable clipboard sink. Writes `outPath` when non-empty; copies when `toClipboard`.
+/// The result path is "" for a clipboard-only export.
+pub fn export_with<F, C>(
+    req: &ExportRequest,
+    progress: F,
+    clipboard: C,
+) -> Result<ExportResult, String>
+where
+    F: Fn(usize, usize) + Sync,
+    C: FnOnce(&RgbaImage) -> Result<(), String>,
+{
+    let to_file = !req.out_path.trim().is_empty();
+    if !to_file && !req.to_clipboard {
         return Err("No output path given".into());
     }
     let img = render(req, progress)?;
-    encode_to_file(&img, req.format, req.quality, Path::new(&req.out_path))?;
+    if to_file {
+        encode_to_file(&img, req.format, req.quality, Path::new(&req.out_path))?;
+    }
+    if req.to_clipboard {
+        clipboard(&img)?;
+    }
     Ok(ExportResult {
-        path: req.out_path.clone(),
+        path: if to_file {
+            req.out_path.clone()
+        } else {
+            String::new()
+        },
         width: img.width(),
         height: img.height(),
     })

@@ -28,6 +28,8 @@ fn req(doc_w: f64, doc_h: f64, long_edge: u32, layers: Vec<ExportLayer>) -> Expo
         quality: 90,
         out_path: String::new(),
         layers,
+        background_image: None,
+        to_clipboard: false,
     }
 }
 
@@ -40,6 +42,7 @@ fn photo_layer(frame: FrameRect, path: &Path, ox: f64) -> ExportPhoto {
             offset_x: ox,
             offset_y: 0.5,
         },
+        fit: PhotoFit::Cover,
         adjust: Adjust::default(),
         style: Style::default(),
     }
@@ -264,7 +267,11 @@ fn rotation_90_maps_pixels() {
     l.frame.rotation = 90.0;
     let img = render1(200.0, l.clone(), "#00ff00");
     // CW: the left of the image goes to the top, the top of the image goes to the right.
-    assert!(near(img.get_pixel(112, 75), RED), "{:?}", img.get_pixel(112, 75));
+    assert!(
+        near(img.get_pixel(112, 75), RED),
+        "{:?}",
+        img.get_pixel(112, 75)
+    );
     assert!(near(img.get_pixel(87, 75), WHITE));
     assert!(near(img.get_pixel(112, 125), BLUE));
     assert!(near(img.get_pixel(87, 125), BLACK));
@@ -333,8 +340,20 @@ fn border_colour_at_edge() {
     l.style.border_width = 5.0;
     l.style.border_color = "#0000ff".into();
     let img = render1(100.0, l.clone(), "#00ff00");
-    for (x, y) in [(10, 50), (12, 50), (50, 12), (87, 50), (50, 89), (10, 10), (89, 89)] {
-        assert!(near(img.get_pixel(x, y), BLUE), "border {x},{y}: {:?}", img.get_pixel(x, y));
+    for (x, y) in [
+        (10, 50),
+        (12, 50),
+        (50, 12),
+        (87, 50),
+        (50, 89),
+        (10, 10),
+        (89, 89),
+    ] {
+        assert!(
+            near(img.get_pixel(x, y), BLUE),
+            "border {x},{y}: {:?}",
+            img.get_pixel(x, y)
+        );
     }
     for (x, y) in [(50, 50), (16, 50), (50, 84)] {
         assert!(near(img.get_pixel(x, y), RED), "inside {x},{y}");
@@ -347,7 +366,11 @@ fn border_colour_at_edge() {
     assert!(near(img.get_pixel(11, 11), GREEN));
     assert!(near(img.get_pixel(12, 50), BLUE));
     // On the 45° diagonal, just inside the arc (centre (30,30), r 20 -> arc at 15.86): border.
-    assert!(near(img.get_pixel(17, 17), BLUE), "{:?}", img.get_pixel(17, 17));
+    assert!(
+        near(img.get_pixel(17, 17), BLUE),
+        "{:?}",
+        img.get_pixel(17, 17)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -397,10 +420,18 @@ fn opacity_half_blends() {
     let mut l = photo_layer(fr(0.0, 0.0, 100.0, 100.0), &p, 0.5);
     l.style.opacity = 0.5;
     let img = render1(100.0, l.clone(), "#00ff00");
-    assert!(near_tol(img.get_pixel(50, 50), [128, 127, 0], 2), "{:?}", img.get_pixel(50, 50));
+    assert!(
+        near_tol(img.get_pixel(50, 50), [128, 127, 0], 2),
+        "{:?}",
+        img.get_pixel(50, 50)
+    );
     l.frame.rotation = 30.0;
     let img = render1(100.0, l.clone(), "#00ff00");
-    assert!(near_tol(img.get_pixel(50, 50), [128, 127, 0], 2), "{:?}", img.get_pixel(50, 50));
+    assert!(
+        near_tol(img.get_pixel(50, 50), [128, 127, 0], 2),
+        "{:?}",
+        img.get_pixel(50, 50)
+    );
     l.style.opacity = 0.0;
     let img = render1(100.0, l, "#00ff00");
     assert!(near_tol(img.get_pixel(50, 50), GREEN, 0));
@@ -535,18 +566,31 @@ fn raster_layer_placement_and_alpha() {
     let img = render(&req(100.0, 100.0, 100, vec![layer(10.0, 20.0)]), |_, _| {}).unwrap();
     assert_eq!(img.get_pixel(10, 20).0, [0, 0, 255, 255]);
     assert_eq!(img.get_pixel(19, 29).0, [0, 0, 255, 255]);
-    assert!(near_tol(img.get_pixel(25, 25), [128, 127, 0], 1), "{:?}", img.get_pixel(25, 25));
+    assert!(
+        near_tol(img.get_pixel(25, 25), [128, 127, 0], 1),
+        "{:?}",
+        img.get_pixel(25, 25)
+    );
     assert_eq!(img.get_pixel(9, 25).0, [0, 255, 0, 255]);
     assert_eq!(img.get_pixel(30, 25).0, [0, 255, 0, 255]);
     assert_eq!(img.get_pixel(15, 30).0, [0, 255, 0, 255]);
     // k = 2: resized to 40x20 at (20,40), alpha preserved.
     let img = render(&req(100.0, 100.0, 200, vec![layer(10.0, 20.0)]), |_, _| {}).unwrap();
     assert!(near_tol(img.get_pixel(25, 50), BLUE, 2));
-    assert!(near_tol(img.get_pixel(52, 50), [128, 127, 0], 3), "{:?}", img.get_pixel(52, 50));
+    assert!(
+        near_tol(img.get_pixel(52, 50), [128, 127, 0], 3),
+        "{:?}",
+        img.get_pixel(52, 50)
+    );
     assert!(near_tol(img.get_pixel(18, 50), GREEN, 0));
     assert!(near_tol(img.get_pixel(62, 50), GREEN, 0));
     // Partly off-canvas: clipped, no panic; data: prefix tolerated.
-    let mut r = req(100.0, 100.0, 100, vec![layer(-5.0, -5.0), layer(95.0, 95.0)]);
+    let mut r = req(
+        100.0,
+        100.0,
+        100,
+        vec![layer(-5.0, -5.0), layer(95.0, 95.0)],
+    );
     if let ExportLayer::Raster(ras) = &mut r.layers[1] {
         ras.png_base64 = format!("data:image/png;base64,{}", ras.png_base64);
     }
@@ -600,7 +644,12 @@ fn layers_composite_bottom_to_top() {
 fn webp_output_decodes() {
     let dir = temp_dir("webp");
     let a = solid(&dir, "red.png", 30, 20, RED);
-    let mut r = req(300.0, 200.0, 150, vec![cell(0.0, 0.0, 150.0, 200.0, &a, 0.5)]);
+    let mut r = req(
+        300.0,
+        200.0,
+        150,
+        vec![cell(0.0, 0.0, 150.0, 200.0, &a, 0.5)],
+    );
     r.format = ExportFormat::Webp;
     r.out_path = dir.join("out.webp").to_string_lossy().into_owned();
     let res = export(&r, |_, _| {}).unwrap();
@@ -659,11 +708,18 @@ fn transparent_background_renders_alpha() {
     let dir = temp_dir("transparent");
     let r = transparent_req(&dir);
     let img = render(&r, |_, _| {}).unwrap();
-    assert_eq!(img.get_pixel(35, 15).0[3], 0, "empty area fully transparent");
+    assert_eq!(
+        img.get_pixel(35, 15).0[3],
+        0,
+        "empty area fully transparent"
+    );
     assert_eq!(img.get_pixel(2, 5).0, [255, 0, 0, 255], "photo opaque");
     // Straight-alpha colour kept for the half-transparent raster over nothing.
     let px = img.get_pixel(25, 5).0;
-    assert!((px[3] as i32 - 128).abs() <= 1 && px[2] >= 250 && px[0] <= 2, "{px:?}");
+    assert!(
+        (px[3] as i32 - 128).abs() <= 1 && px[2] >= 250 && px[0] <= 2,
+        "{px:?}"
+    );
     // Over the opaque photo the result is opaque and blended.
     let px = img.get_pixel(7, 5).0;
     assert_eq!(px[3], 255);
@@ -687,7 +743,10 @@ fn transparent_export_formats() {
         let mut r = base.clone();
         r.format = fmt;
         r.quality = 95;
-        r.out_path = dir.join(format!("out.{ext}")).to_string_lossy().into_owned();
+        r.out_path = dir
+            .join(format!("out.{ext}"))
+            .to_string_lossy()
+            .into_owned();
         export(&r, |_, _| {}).unwrap();
         image::open(&r.out_path).unwrap()
     };
@@ -704,10 +763,18 @@ fn transparent_export_formats() {
     let img = out(ExportFormat::Jpeg, "jpg");
     assert!(!img.color().has_alpha());
     let img = img.to_rgba8();
-    assert!(near(img.get_pixel(35, 15), WHITE), "{:?}", img.get_pixel(35, 15));
+    assert!(
+        near(img.get_pixel(35, 15), WHITE),
+        "{:?}",
+        img.get_pixel(35, 15)
+    );
     assert!(near(img.get_pixel(2, 5), RED));
     // 50% blue over white
-    assert!(near_tol(img.get_pixel(25, 5), [127, 127, 255], 10), "{:?}", img.get_pixel(25, 5));
+    assert!(
+        near_tol(img.get_pixel(25, 5), [127, 127, 255], 10),
+        "{:?}",
+        img.get_pixel(25, 5)
+    );
     // Opaque background still writes RGB PNGs.
     let mut r = base.clone();
     r.background = "#ffffff".into();
@@ -723,7 +790,11 @@ fn jpeg_quality_honoured() {
     let p = dir.join("noise.png");
     let mut src = RgbImage::new(64, 64);
     for (x, y, px) in src.enumerate_pixels_mut() {
-        *px = Rgb([(x * 37 % 256) as u8, (y * 91 % 256) as u8, ((x ^ y) * 13 % 256) as u8]);
+        *px = Rgb([
+            (x * 37 % 256) as u8,
+            (y * 91 % 256) as u8,
+            ((x ^ y) * 13 % 256) as u8,
+        ]);
     }
     src.save(&p).unwrap();
     let size = |q: u8| {
@@ -794,11 +865,19 @@ fn large_export_timing() {
         let p = dir.join(format!("p{i}.jpg"));
         let mut img = RgbImage::new(4000, 3000);
         for (x, y, px) in img.enumerate_pixels_mut() {
-            *px = Rgb([(x / 16 + i * 20) as u8, (y / 12) as u8, ((x + y) / 30) as u8]);
+            *px = Rgb([
+                (x / 16 + i * 20) as u8,
+                (y / 12) as u8,
+                ((x + y) / 30) as u8,
+            ]);
         }
         img.save(&p).unwrap();
         let (col, row) = ((i % 4) as f64, (i / 4) as f64);
-        let mut l = photo_layer(fr(60.0 + col * 720.0, 60.0 + row * 720.0, 660.0, 495.0), &p, 0.5);
+        let mut l = photo_layer(
+            fr(60.0 + col * 720.0, 60.0 + row * 720.0, 660.0, 495.0),
+            &p,
+            0.5,
+        );
         l.frame.rotation = if i % 2 == 0 { 0.0 } else { 7.0 };
         l.style.radius = 20.0;
         l.style.border_width = 10.0;
@@ -821,4 +900,363 @@ fn large_export_timing() {
         t.elapsed()
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v4: contain fit, background image, clipboard
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn placement_contain_matches_ts() {
+    let c = Rect {
+        x: 10.0,
+        y: 20.0,
+        w: 100.0,
+        h: 100.0,
+    };
+    let p = photo_placement_fit(c, 200.0, 100.0, CropSpec::default(), PhotoFit::Contain);
+    assert_eq!(
+        p,
+        Rect {
+            x: 10.0,
+            y: 45.0,
+            w: 100.0,
+            h: 50.0
+        }
+    );
+    // offsetY 0 puts the letterboxed photo at the top; zoom 2 makes it overflow like cover.
+    let crop = CropSpec {
+        zoom: 2.0,
+        offset_x: 0.5,
+        offset_y: 0.0,
+    };
+    let p = photo_placement_fit(c, 200.0, 100.0, crop, PhotoFit::Contain);
+    assert_eq!(
+        p,
+        Rect {
+            x: -40.0,
+            y: 20.0,
+            w: 200.0,
+            h: 100.0
+        }
+    );
+    // Cover stays what photo_placement always returned.
+    assert_eq!(
+        photo_placement_fit(c, 200.0, 100.0, CropSpec::default(), PhotoFit::Cover),
+        photo_placement(c, 200.0, 100.0, CropSpec::default())
+    );
+}
+
+#[test]
+fn contain_leaves_transparent_bars() {
+    let dir = temp_dir("contain");
+    let p = halves(&dir); // 200x100, red | blue
+    let mut l = photo_layer(fr(0.0, 0.0, 100.0, 100.0), &p, 0.5);
+    l.fit = PhotoFit::Contain;
+    let img = render1(100.0, l.clone(), "transparent");
+    // Photo letterboxed to 100x50 at y 25..75: whole image visible (both halves), bars transparent.
+    assert!(near(img.get_pixel(10, 50), RED) && img.get_pixel(10, 50)[3] == 255);
+    assert!(near(img.get_pixel(90, 50), BLUE));
+    for (x, y) in [(50, 5), (50, 20), (50, 80), (50, 95)] {
+        assert_eq!(img.get_pixel(x, y)[3], 0, "bar at {x},{y}");
+    }
+    // Over a colour background the bars show the background.
+    let img = render1(100.0, l.clone(), "#00ff00");
+    assert!(near(img.get_pixel(50, 10), GREEN));
+    assert!(near(img.get_pixel(10, 50), RED));
+    // Border still on the frame (around the bars), bars stay transparent inside it.
+    let mut b = l.clone();
+    b.style.border_width = 4.0;
+    b.style.border_color = "#000000".into();
+    let img = render1(100.0, b, "transparent");
+    assert_eq!(
+        img.get_pixel(50, 1).0,
+        [0, 0, 0, 255],
+        "border over the bar"
+    );
+    assert_eq!(
+        img.get_pixel(1, 50).0,
+        [0, 0, 0, 255],
+        "border over the photo"
+    );
+    assert_eq!(img.get_pixel(50, 10)[3], 0, "bar inside the border");
+    assert!(near(img.get_pixel(10, 50), RED));
+    // Rotated contain with border: still a border ring and a transparent bar.
+    let mut r = l.clone();
+    r.frame.rotation = 180.0;
+    r.style.border_width = 4.0;
+    r.style.border_color = "#000000".into();
+    let img = render1(100.0, r, "transparent");
+    assert!(img.get_pixel(50, 1)[3] > 200 && img.get_pixel(50, 1)[0] < 30);
+    assert_eq!(img.get_pixel(50, 12)[3], 0);
+    assert!(near(img.get_pixel(10, 50), BLUE), "180° swaps sides");
+    // Radius cuts the frame corners.
+    let mut rr = l.clone();
+    rr.style.radius = 30.0;
+    rr.style.border_width = 2.0;
+    let img = render1(100.0, rr, "transparent");
+    assert_eq!(img.get_pixel(1, 1)[3], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cover_fit_unchanged() {
+    let dir = temp_dir("coverfit");
+    let p = halves(&dir);
+    let l = photo_layer(fr(0.0, 0.0, 100.0, 100.0), &p, 0.5);
+    let img = render1(100.0, l.clone(), "transparent");
+    assert!(img.pixels().all(|px| px[3] == 255), "cover fills the frame");
+    assert!(near(img.get_pixel(25, 50), RED));
+    assert!(near(img.get_pixel(75, 50), BLUE));
+    assert!(near(img.get_pixel(25, 2), RED));
+    // `fit` absent in JSON = cover.
+    let j = r##"{"frame":{"x":0,"y":0,"w":100,"h":100},"path":"a.jpg"}"##;
+    assert_eq!(
+        serde_json::from_str::<ExportPhoto>(j).unwrap().fit,
+        PhotoFit::Cover
+    );
+    let j = r##"{"frame":{"x":0,"y":0,"w":100,"h":100},"path":"a.jpg","fit":"contain"}"##;
+    assert_eq!(
+        serde_json::from_str::<ExportPhoto>(j).unwrap().fit,
+        PhotoFit::Contain
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn bg_spec(
+    path: &Path,
+    mode: BackgroundMode,
+    blur: f64,
+    tile_size: f64,
+) -> Option<BackgroundImageSpec> {
+    Some(BackgroundImageSpec {
+        path: path.to_string_lossy().into_owned(),
+        mode,
+        blur,
+        tile_size,
+    })
+}
+
+#[test]
+fn background_image_cover_under_layers() {
+    let dir = temp_dir("bgcover");
+    let p = halves(&dir); // 200x100 red | blue
+    let black = solid(&dir, "black.png", 10, 10, BLACK);
+    // Square doc: cover scales the 2:1 photo to 200x100 px tall... centred: x 50..150 of it visible.
+    let mut r = req(
+        100.0,
+        100.0,
+        200,
+        vec![cell(40.0, 40.0, 20.0, 20.0, &black, 0.5)],
+    );
+    r.background = "transparent".into();
+    r.background_image = bg_spec(&p, BackgroundMode::Cover, 0.0, 600.0);
+    let img = render(&r, |_, _| {}).unwrap();
+    assert_eq!(img.dimensions(), (200, 200));
+    assert!(
+        img.pixels().all(|px| px[3] == 255),
+        "background image covers everything"
+    );
+    assert!(near(img.get_pixel(2, 2), RED));
+    assert!(near(img.get_pixel(60, 190), RED));
+    assert!(near(img.get_pixel(140, 10), BLUE));
+    assert!(near(img.get_pixel(197, 197), BLUE));
+    assert!(near(img.get_pixel(100, 100), BLACK), "layers drawn on top");
+    // Empty path = no background image.
+    r.background_image.as_mut().unwrap().path = String::new();
+    let img = render(&r, |_, _| {}).unwrap();
+    assert_eq!(img.get_pixel(2, 2)[3], 0);
+    // Missing file is an error, like a missing photo.
+    r.background_image = bg_spec(
+        Path::new("Z:/does/not/exist.png"),
+        BackgroundMode::Cover,
+        0.0,
+        1.0,
+    );
+    assert!(render(&r, |_, _| {}).is_err());
+    // Same path used by a photo layer and the background: decoded once via the shared cache, both drawn.
+    let mut r = req(
+        100.0,
+        100.0,
+        100,
+        vec![cell(0.0, 0.0, 50.0, 100.0, &p, 1.0)],
+    );
+    r.background_image = bg_spec(&p, BackgroundMode::Cover, 0.0, 600.0);
+    let img = render(&r, |_, _| {}).unwrap();
+    assert!(
+        near(img.get_pixel(25, 50), BLUE),
+        "photo layer, offset 1 = right half"
+    );
+    assert!(near(img.get_pixel(75, 50), BLUE));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_image_tiles() {
+    let dir = temp_dir("bgtile");
+    // 20x10 tile: red left half, blue right half; a white bottom row marks the tile's bottom.
+    let p = dir.join("tile.png");
+    let mut src = RgbImage::new(20, 10);
+    for (x, y, px) in src.enumerate_pixels_mut() {
+        *px = Rgb(if y == 9 {
+            WHITE
+        } else if x < 10 {
+            RED
+        } else {
+            BLUE
+        });
+    }
+    src.save(&p).unwrap();
+    // tileSize 20 doc units at k = 2 -> 40x20 px tiles from the top-left.
+    let mut r = req(100.0, 50.0, 200, vec![]);
+    r.background_image = bg_spec(&p, BackgroundMode::Tile, 0.0, 20.0);
+    let img = render(&r, |_, _| {}).unwrap();
+    assert_eq!(img.dimensions(), (200, 100));
+    for ty in [0u32, 20, 40, 60, 80] {
+        for tx in [0u32, 40, 80, 120, 160] {
+            assert!(near(img.get_pixel(tx + 5, ty + 5), RED), "tile {tx},{ty}");
+            assert!(near(img.get_pixel(tx + 35, ty + 5), BLUE), "tile {tx},{ty}");
+            assert!(
+                near(img.get_pixel(tx + 5, ty + 19), WHITE),
+                "tile bottom {tx},{ty}"
+            );
+        }
+    }
+    // A tile bigger than the output: only its top-left part is visible.
+    r.background_image = bg_spec(&p, BackgroundMode::Tile, 0.0, 1000.0);
+    let img = render(&r, |_, _| {}).unwrap();
+    assert!(img.pixels().all(|px| near(px, RED)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_image_blur() {
+    let dir = temp_dir("bgblur");
+    let p = halves(&dir);
+    let mut r = req(100.0, 100.0, 200, vec![]);
+    r.background = "transparent".into();
+    // Unblurred: hard edge at x = 100.
+    r.background_image = bg_spec(&p, BackgroundMode::Cover, 0.0, 1.0);
+    let sharp = render(&r, |_, _| {}).unwrap();
+    assert!(near(sharp.get_pixel(98, 100), RED) && near(sharp.get_pixel(101, 100), BLUE));
+    // blur 10 doc -> sigma 5 doc = 10 px at k=2 (downscaled path). Blurred across the edge, no faded borders.
+    for blur in [10.0, 1.0] {
+        r.background_image = bg_spec(&p, BackgroundMode::Cover, blur, 1.0);
+        let img = render(&r, |_, _| {}).unwrap();
+        assert_eq!(img.dimensions(), (200, 200));
+        assert!(
+            img.pixels().all(|px| px[3] >= 254),
+            "blur {blur}: edges stay opaque"
+        );
+        let edge = img.get_pixel(100, 100);
+        assert!(
+            (30..=225).contains(&edge[0]) && (30..=225).contains(&edge[2]),
+            "blur {blur}: {edge:?}"
+        );
+        assert!(
+            near_tol(img.get_pixel(1, 1), RED, 12),
+            "blur {blur}: corner not darkened"
+        );
+        assert!(near_tol(img.get_pixel(198, 198), BLUE, 12), "blur {blur}");
+        assert!(near_tol(img.get_pixel(20, 100), RED, 12), "blur {blur}");
+    }
+    // Sigma 10 px: a pixel 10 px left of the edge (1σ) is ~84% red.
+    r.background_image = bg_spec(&p, BackgroundMode::Cover, 10.0, 1.0);
+    let img = render(&r, |_, _| {}).unwrap();
+    let px = img.get_pixel(90, 100);
+    assert!((px[0] as i32 - 214).abs() < 25, "{px:?}");
+    // A huge blur stays fast (downscaled) and still renders the full size.
+    let t = std::time::Instant::now();
+    let mut big = req(1000.0, 1000.0, 3000, vec![]);
+    big.background_image = bg_spec(&p, BackgroundMode::Cover, 200.0, 1.0);
+    let img = render(&big, |_, _| {}).unwrap();
+    assert_eq!(img.dimensions(), (3000, 3000));
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        t.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_export_paths() {
+    let dir = temp_dir("clip");
+    let a = solid(&dir, "red.png", 10, 10, RED);
+    let mut r = req(20.0, 10.0, 40, vec![cell(0.0, 0.0, 10.0, 10.0, &a, 0.5)]);
+    r.to_clipboard = true;
+    // Clipboard only: nothing written, path "".
+    let mut got: Option<(u32, u32, [u8; 4])> = None;
+    let res = export_with(
+        &r,
+        |_, _| {},
+        |img| {
+            got = Some((img.width(), img.height(), img.get_pixel(5, 5).0));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        res,
+        ExportResult {
+            path: String::new(),
+            width: 40,
+            height: 20
+        }
+    );
+    assert_eq!(got, Some((40, 20, [255, 0, 0, 255])));
+    // Clipboard + file.
+    r.out_path = dir.join("both.png").to_string_lossy().into_owned();
+    let mut called = false;
+    let res = export_with(
+        &r,
+        |_, _| {},
+        |_| {
+            called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(called);
+    assert_eq!(res.path, r.out_path);
+    assert_eq!(image::image_dimensions(&r.out_path).unwrap(), (40, 20));
+    // Clipboard errors propagate.
+    r.out_path = String::new();
+    assert!(export_with(&r, |_, _| {}, |_| Err("busy".into())).is_err());
+    // Neither file nor clipboard requested: error; file only never touches the clipboard.
+    r.to_clipboard = false;
+    assert!(export(&r, |_, _| {}).is_err());
+    r.out_path = dir.join("file.png").to_string_lossy().into_owned();
+    let res = export_with(&r, |_, _| {}, |_| panic!("clipboard must not be used")).unwrap();
+    assert_eq!(res.path, r.out_path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn request_deserializes_v4_fields() {
+    let json = r##"{"docWidth":100,"docHeight":50,"background":"transparent","longEdge":200,"format":"png",
+        "quality":90,"outPath":"","toClipboard":true,
+        "backgroundImage":{"path":"C:/bg.jpg","mode":"tile","blur":12.5,"tileSize":300},
+        "layers":[{"kind":"photo","frame":{"x":0,"y":0,"w":10,"h":10},"path":"a.jpg","fit":"contain"}]}"##;
+    let r: ExportRequest = serde_json::from_str(json).unwrap();
+    assert!(r.to_clipboard);
+    assert_eq!(
+        r.background_image,
+        Some(BackgroundImageSpec {
+            path: "C:/bg.jpg".into(),
+            mode: BackgroundMode::Tile,
+            blur: 12.5,
+            tile_size: 300.0
+        })
+    );
+    match &r.layers[0] {
+        ExportLayer::Photo(p) => assert_eq!(p.fit, PhotoFit::Contain),
+        _ => panic!("expected photo"),
+    }
+    // Absent / null v4 fields default.
+    let r: ExportRequest = serde_json::from_str(
+        r##"{"docWidth":1,"docHeight":1,"background":"#000","longEdge":1,"format":"png","quality":1,"outPath":"x.png","layers":[],"backgroundImage":null}"##,
+    )
+    .unwrap();
+    assert!(!r.to_clipboard && r.background_image.is_none());
 }
