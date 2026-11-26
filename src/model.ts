@@ -1,73 +1,106 @@
-// Shared data model. SINGLE SOURCE OF TRUTH for all modules — do not change without updating CONTRACT.md.
-// All geometry is in document units: fixed width DOC_WIDTH, height derived by the layout engine.
-// Output pixel size is NOT part of the layout; it is an export parameter (export.longEdge).
+// Shared data model (v2). SINGLE SOURCE OF TRUTH — do not change without updating CONTRACT.md.
+// Everything is freeform: every item has its own frame. "Arrange" (auto rows / grids) is a one-shot action
+// that rewrites frames. Geometry is in document units: canvas width is always DOC_WIDTH.
+// Output pixel size is NOT part of the document; it is an export parameter (export.longEdge).
 
 export const DOC_WIDTH = 3000;
 
-// 'free' (default): every photo has its own frame — move/resize/rotate anywhere.
-// 'auto' / 'grid': frames are derived live from photo order + settings.
-export type LayoutMode = 'free' | 'auto' | 'grid';
-export type Template = '2x2' | '1x2' | '1x3' | '2x3' | '3x3' | 'big';
-export type FrameShape = 'free' | number; // number = width / height
+export type ItemKind = 'photo' | 'text' | 'shape';
+export type Template = 'auto-rows' | 'grid-auto' | '1x2' | '2x1' | '1x3' | '3x1' | '2x2' | '2x3' | '3x2' | '3x3' | 'big-left' | 'big-top';
 export type FitMode = 'fill' | 'pad';
-export type ExportFormat = 'png' | 'jpeg';
+export type ExportFormat = 'png' | 'jpeg' | 'webp';
+export type AlignOp = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom';
+export type ZOp = 'front' | 'back' | 'forward' | 'backward';
 
 export interface Asset {
-  id: string;          // stable unique id (e.g. "a1", "a2"...)
+  id: string;          // stable unique id ("a1", "a2", ...)
   path: string;        // absolute path to the original file
   rel?: string;        // path relative to the project file (written by Rust save_project)
   name: string;        // file name for display
-  width: number;       // pixel width AFTER EXIF orientation is applied
-  height: number;      // pixel height AFTER EXIF orientation is applied
+  width: number;       // pixel width AFTER EXIF orientation
+  height: number;      // pixel height AFTER EXIF orientation
   missing?: boolean;   // set by load_project when the file cannot be found
 }
 
+/** Unrotated rectangle in document units; rotation = degrees CLOCKWISE about the rect centre. */
+export interface FrameRect { x: number; y: number; w: number; h: number; rotation: number }
+
 export interface Crop {
-  zoom: number;    // >= 1. 1 = photo just covers its cell
+  zoom: number;    // >= 1. 1 = photo just covers its frame
   offsetX: number; // 0..1, which part of the overflow is visible (0.5 = centred)
   offsetY: number; // 0..1
 }
 
-/** Unrotated rectangle in document units; rotation is degrees CLOCKWISE about the rect centre. */
-export interface FrameRect { x: number; y: number; w: number; h: number; rotation: number }
+/** Photo adjustments. brightness/contrast/saturation in -1..1, 0 = unchanged. Maths: see applyAdjustPixel(). */
+export interface Adjust { brightness: number; contrast: number; saturation: number; grayscale: boolean; flipX: boolean; flipY: boolean }
+
+/** Drop shadow, sizes in document units. Shape = the item's (rounded) frame, offset, gaussian-blurred with sigma = blur/2. */
+export interface Shadow { enabled: boolean; color: string; opacity: number; blur: number; offsetX: number; offsetY: number }
+
+/**
+ * Styling shared by all kinds.
+ * opacity 0..1 applies to the whole item incl. border (shadow opacity is multiplied by it).
+ * borderWidth (doc units) is an INNER stroke along the frame edge; radius (doc units) rounds the frame corners
+ * and clips photo + border (ellipse shapes ignore radius). Text ignores border/radius (shadow + opacity apply to glyphs).
+ */
+export interface Style { opacity: number; borderWidth: number; borderColor: string; radius: number; shadow: Shadow }
+
+export interface TextProps {
+  content: string;
+  fontFamily: string;      // any installed font name or CSS generic family
+  fontSize: number;        // document units
+  color: string;
+  bold: boolean;
+  italic: boolean;
+  align: 'left' | 'center' | 'right';
+  lineHeight: number;      // multiple of fontSize
+}
+
+export interface ShapeProps { type: 'rect' | 'ellipse'; fill: string }
 
 export interface Item {
-  id: string;      // stable unique id (e.g. "i1")
-  assetId: string;
-  crop: Crop;
-  frame?: FrameRect; // used in 'free' mode (store guarantees it is set there); ignored by auto/grid
+  id: string;          // stable unique id ("i1", ...)
+  kind: ItemKind;
+  frame: FrameRect;
+  style: Style;
+  locked: boolean;     // locked items cannot be selected/moved on the canvas (select via the layers list)
+  hidden: boolean;     // hidden items are not drawn and not exported
+  // photo only
+  assetId?: string;
+  crop?: Crop;
+  adjust?: Adjust;
+  // text only
+  text?: TextProps;
+  // shape only
+  shape?: ShapeProps;
+}
+
+/** Deep-partial patch for actions.updateItem (kind, id, assetId are not patchable — use replacePhoto). */
+export interface ItemPatch {
+  frame?: Partial<FrameRect>;
+  style?: Partial<Omit<Style, 'shadow'>> & { shadow?: Partial<Shadow> };
+  crop?: Partial<Crop>;
+  adjust?: Partial<Adjust>;
+  text?: Partial<TextProps>;
+  shape?: Partial<ShapeProps>;
+  locked?: boolean;
+  hidden?: boolean;
 }
 
 export interface Project {
-  version: 1;
-  arrange: { mode: LayoutMode; template: Template; gap: number; margin: number; background: string };
-  frame: { shape: FrameShape; fit: FitMode };   // fit is ignored in 'free' mode
-  canvas: { height: number };                   // canvas height for 'free' mode when frame.shape === 'free'
+  version: 2;
+  canvas: { height: number; background: string };                 // width is DOC_WIDTH
+  arrange: { template: Template; gap: number; margin: number; fit: FitMode; resizeCanvas: boolean }; // settings for the Arrange action
   export: { longEdge: number; format: ExportFormat; quality: number };
-  assets: Asset[];   // everything in the tray
-  items: Item[];     // what is in the collage, in arrangement order (free mode: z-order, last = on top)
-}
-
-/** One rectangle produced by the layout engine, in document units. */
-export interface Cell {
-  x: number; y: number; w: number; h: number;   // unrotated rect
-  rotation: number;  // degrees clockwise about the cell centre (always 0 in auto/grid)
-  itemIndex: number; // index into project.items, or -1 for an empty grid cell
-}
-
-export interface LayoutResult {
-  width: number;    // always DOC_WIDTH
-  height: number;
-  cells: Cell[];
-  overflow: number; // number of items that did not fit (grid mode); 0 in auto mode
+  assets: Asset[];   // everything in the tray (a photo can be used by several items)
+  items: Item[];     // z-order: first = bottom, last = top
 }
 
 export function defaultProject(): Project {
   return {
-    version: 1,
-    arrange: { mode: 'free', template: '2x2', gap: 24, margin: 48, background: '#ffffff' },
-    frame: { shape: 'free', fit: 'fill' },
-    canvas: { height: 2250 },
+    version: 2,
+    canvas: { height: 2250, background: '#ffffff' },
+    arrange: { template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeCanvas: true },
     export: { longEdge: 3000, format: 'jpeg', quality: 92 },
     assets: [],
     items: [],
@@ -75,28 +108,48 @@ export function defaultProject(): Project {
 }
 
 export const defaultCrop = (): Crop => ({ zoom: 1, offsetX: 0.5, offsetY: 0.5 });
+export const defaultAdjust = (): Adjust => ({ brightness: 0, contrast: 0, saturation: 0, grayscale: false, flipX: false, flipY: false });
+export const defaultShadow = (): Shadow => ({ enabled: false, color: '#000000', opacity: 0.35, blur: 30, offsetX: 0, offsetY: 12 });
+export const defaultStyle = (): Style => ({ opacity: 1, borderWidth: 0, borderColor: '#ffffff', radius: 0, shadow: defaultShadow() });
+export const defaultText = (): TextProps => ({
+  content: 'Text', fontFamily: 'Georgia', fontSize: 120, color: '#111111', bold: false, italic: false, align: 'center', lineHeight: 1.2,
+});
+export const defaultShape = (type: ShapeProps['type'] = 'rect'): ShapeProps => ({ type, fill: '#e0e0e0' });
 
-/**
- * Where a photo is drawn for a given cell (same maths in TS preview and Rust export).
- * imgW/imgH = oriented image size in any unit; returns the destination rect of the WHOLE
- * image in document units. Caller clips to the cell.
- */
-export function photoPlacement(cell: { x: number; y: number; w: number; h: number }, imgW: number, imgH: number, crop: Crop) {
-  const s = Math.max(cell.w / imgW, cell.h / imgH) * Math.max(1, crop.zoom);
-  const w = imgW * s, h = imgH * s;
-  return { x: cell.x - (w - cell.w) * crop.offsetX, y: cell.y - (h - cell.h) * crop.offsetY, w, h };
+/** Fill in fields missing from older/partial project files. Items without frames get w=h=0 (the store re-arranges those). */
+export function normalizeProject(p: Partial<Omit<Project, 'items'>> & { items?: Partial<Item>[] }): Project {
+  const d = defaultProject();
+  const items = (p.items ?? []).map((it, n) => {
+    const kind: ItemKind = it.kind ?? 'photo';
+    const base: Item = {
+      id: it.id ?? `i${n + 1}`, kind,
+      frame: { x: 0, y: 0, w: 0, h: 0, rotation: 0, ...(it.frame ?? {}) },
+      style: { ...defaultStyle(), ...(it.style ?? {}), shadow: { ...defaultShadow(), ...(it.style?.shadow ?? {}) } },
+      locked: it.locked ?? false, hidden: it.hidden ?? false,
+    };
+    if (kind === 'photo') { base.assetId = it.assetId; base.crop = { ...defaultCrop(), ...(it.crop ?? {}) }; base.adjust = { ...defaultAdjust(), ...(it.adjust ?? {}) }; }
+    if (kind === 'text') base.text = { ...defaultText(), ...(it.text ?? {}) };
+    if (kind === 'shape') base.shape = { ...defaultShape(), ...(it.shape ?? {}) };
+    return base;
+  });
+  return {
+    version: 2,
+    canvas: { ...d.canvas, ...(p.canvas ?? {}) },
+    arrange: { ...d.arrange, ...(p.arrange ?? {}) },
+    export: { ...d.export, ...(p.export ?? {}) },
+    assets: p.assets ?? [],
+    items,
+  };
 }
 
-/** Fill in fields added after a project file was written (older saves have no canvas / frames). */
-export function normalizeProject(p: Project): Project {
-  const d = defaultProject();
-  return {
-    ...d, ...p,
-    arrange: { ...d.arrange, ...p.arrange },
-    frame: { ...d.frame, ...p.frame },
-    canvas: { ...d.canvas, ...(p.canvas ?? {}) },
-    export: { ...d.export, ...p.export },
-  };
+/**
+ * Where the WHOLE photo is drawn relative to its frame, in the frame's unrotated coordinate space
+ * (same maths in TS preview and Rust export). Caller clips to the frame (with radius).
+ */
+export function photoPlacement(frame: { x: number; y: number; w: number; h: number }, imgW: number, imgH: number, crop: Crop) {
+  const s = Math.max(frame.w / imgW, frame.h / imgH) * Math.max(1, crop.zoom);
+  const w = imgW * s, h = imgH * s;
+  return { x: frame.x - (w - frame.w) * crop.offsetX, y: frame.y - (h - frame.h) * crop.offsetY, w, h };
 }
 
 /** Axis-aligned bounding box of a rotated frame. */
@@ -105,3 +158,23 @@ export function rotatedBounds(f: FrameRect) {
   const bw = f.w * c + f.h * s, bh = f.w * s + f.h * c, cx = f.x + f.w / 2, cy = f.y + f.h / 2;
   return { x: cx - bw / 2, y: cy - bh / 2, w: bw, h: bh };
 }
+
+/**
+ * Photo adjustment maths, channels 0..1 (sRGB, no linearisation). Rust export implements the SAME formula.
+ * Order: brightness (add), contrast (around 0.5), saturation (around Rec.709 luma), grayscale, clamp.
+ * Flip is geometric and applied to the source image before cropping.
+ */
+export function applyAdjustPixel(r: number, g: number, b: number, a: Adjust): [number, number, number] {
+  r += a.brightness; g += a.brightness; b += a.brightness;
+  const k = 1 + a.contrast;
+  r = (r - 0.5) * k + 0.5; g = (g - 0.5) * k + 0.5; b = (b - 0.5) * k + 0.5;
+  let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const s = 1 + a.saturation;
+  r = l + (r - l) * s; g = l + (g - l) * s; b = l + (b - l) * s;
+  if (a.grayscale) { l = 0.2126 * r + 0.7152 * g + 0.0722 * b; r = g = b = l; }
+  const c = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+  return [c(r), c(g), c(b)];
+}
+
+export const isNeutralAdjust = (a?: Adjust) =>
+  !a || (a.brightness === 0 && a.contrast === 0 && a.saturation === 0 && !a.grayscale && !a.flipX && !a.flipY);

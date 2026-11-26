@@ -1,6 +1,6 @@
 // Thin typed wrapper over the Rust commands. The only file that calls invoke().
 import { invoke } from '@tauri-apps/api/core';
-import type { Asset, ExportFormat, Project } from './model';
+import type { Adjust, Asset, Crop, ExportFormat, FrameRect, Project, Style } from './model';
 import { isTauri } from './platform';
 import * as mock from './mock';
 
@@ -11,12 +11,27 @@ export interface ImportResult {
   error?: string;
 }
 
-export interface ExportCell {
-  x: number; y: number; w: number; h: number;       // document units, unrotated rect
-  rotation: number;                                  // degrees clockwise about the cell centre (0 = none)
-  path: string;                                      // original file
-  crop: { zoom: number; offsetX: number; offsetY: number };
+/** A photo layer: Rust renders it from the original file (crop, adjust, flip, radius, border, shadow, opacity, rotation). */
+export interface ExportPhoto {
+  kind: 'photo';
+  frame: FrameRect;     // document units
+  path: string;         // original file
+  crop: Crop;
+  adjust: Adjust;
+  style: Style;
 }
+
+/**
+ * A pre-rendered layer (text, shapes): the frontend rasterises the item INCLUDING rotation, shadow and opacity
+ * at output scale; Rust alpha-composites the PNG at (x, y) scaled to w×h document units.
+ */
+export interface ExportRaster {
+  kind: 'raster';
+  x: number; y: number; w: number; h: number;   // document units, axis-aligned placement
+  pngBase64: string;                            // no data: prefix
+}
+
+export type ExportLayer = ExportPhoto | ExportRaster;
 
 export interface ExportRequest {
   docWidth: number;
@@ -24,9 +39,9 @@ export interface ExportRequest {
   background: string;   // "#rrggbb"
   longEdge: number;     // output pixels of the longer side
   format: ExportFormat;
-  quality: number;      // 1..100, jpeg only
+  quality: number;      // 1..100, jpeg/webp
   outPath: string;
-  cells: ExportCell[];  // in draw order; empty grid cells are omitted
+  layers: ExportLayer[]; // bottom to top; hidden items omitted
 }
 
 export interface ExportResult { path: string; width: number; height: number }
