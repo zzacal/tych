@@ -1,4 +1,4 @@
-// Dev-only harness for src/canvas.ts (v2 freeform). Open /dev/canvas-harness.html on the Vite dev server.
+// Dev-only harness for src/canvas.ts (v3: infinite workspace, optional frame). Open /dev/canvas-harness.html on the Vite dev server.
 // Uses the real store + render; images are generated on a 2D canvas, asset dims are fake (10x preview).
 import { createCanvas } from '../src/canvas';
 import * as store from '../src/store';
@@ -52,16 +52,20 @@ const canvas = createCanvas(container, {
 const log = document.getElementById('log')!;
 subscribe(() => {
   const ui = getUI();
-  log.textContent = `items=${getProject().items.length} sel=[${ui.selection.join(',')}] crop=${ui.cropItem} edit=${ui.editingText}`;
+  log.textContent = `items=${getProject().items.length} sel=[${ui.selection.join(',')}] crop=${ui.cropItem} edit=${ui.editingText} frameEdit=${ui.editingFrame} frame=${JSON.stringify(getProject().canvas.frame)}`;
 });
 
 document.getElementById('fit')!.onclick = () => canvas.fitView();
 document.getElementById('z100')!.onclick = () => canvas.zoomTo100();
 document.getElementById('add')!.onclick = () => addPhotos(1);
 document.getElementById('missing')!.onclick = () => addPhotos(1, true);
-document.getElementById('text')!.onclick = () => actions.addText();
-document.getElementById('rect')!.onclick = () => actions.addShape('rect');
-document.getElementById('ell')!.onclick = () => actions.addShape('ellipse');
+document.getElementById('text')!.onclick = () => actions.addText(canvas.viewCenter());
+document.getElementById('rect')!.onclick = () => actions.addShape('rect', canvas.viewCenter());
+document.getElementById('ell')!.onclick = () => actions.addShape('ellipse', canvas.viewCenter());
+document.getElementById('addframe')!.onclick = () => { actions.frameToContent(); actions.setEditingFrame(true); };
+document.getElementById('editframe')!.onclick = () => actions.setEditingFrame(!getUI().editingFrame);
+document.getElementById('noframe')!.onclick = () => { actions.setEditingFrame(false); actions.setFrame(null); };
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && getUI().editingFrame) actions.setEditingFrame(false); });
 document.getElementById('undo')!.onclick = () => store.undo();
 document.getElementById('clear')!.onclick = () => actions.newProject();
 

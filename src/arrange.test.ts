@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { arrangeFrames, defaultPhotoFrame, fitCanvasToContent, optimalPartitions, partitionRows, templateCells, OPTIMAL_PARTITION_MAX } from './arrange';
+import { arrangeFrames, defaultPhotoFrame, optimalPartitions, partitionRows, templateCells, OPTIMAL_PARTITION_MAX } from './arrange';
 import type { ArrangeOpts } from './arrange';
-import { DOC_WIDTH, rotatedBounds } from './model';
+import { ARRANGE_WIDTH } from './model';
 import type { FrameRect, Template } from './model';
 
-const W = DOC_WIDTH;
-const canvas = { width: W, height: 2250 };
-const opts = (o: Partial<ArrangeOpts> = {}): ArrangeOpts => ({ template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeCanvas: true, ...o });
+const W = ARRANGE_WIDTH;
+const canvas = { x: 0, y: 0, width: W, height: 2250 };
+const opts = (o: Partial<ArrangeOpts> = {}): ArrangeOpts => ({ template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeFrame: true, ...o });
 const close = (a: number, b: number, eps = 1e-6) => expect(Math.abs(a - b)).toBeLessThan(eps);
 
 /** Group frames into rows by y (auto rows). */
@@ -50,7 +50,7 @@ describe('partitions', () => {
 describe('auto-rows', () => {
   const as = [1.5, 0.75, 1.333, 1, 1.777, 0.66, 1.5];
 
-  it('rows span the width exactly, aspect preserved with resizeCanvas, rotation 0', () => {
+  it('rows span the width exactly, aspect preserved with resizeFrame, rotation 0', () => {
     const r = arrangeFrames(as, canvas, opts());
     expect(r.placed).toBe(as.length);
     expect(r.frames.length).toBe(as.length);
@@ -78,8 +78,8 @@ describe('auto-rows', () => {
   });
 
   it('fill hits the canvas height exactly and rows still span the width', () => {
-    const c = { width: W, height: 3000 };
-    const r = arrangeFrames(as, c, opts({ resizeCanvas: false, fit: 'fill' }));
+    const c = { x: 0, y: 0, width: W, height: 3000 };
+    const r = arrangeFrames(as, c, opts({ resizeFrame: false, fit: 'fill' }));
     expect(r.height).toBe(3000);
     const rows = rowsOf(r.frames);
     close(rows[0][0].y, 48);
@@ -89,8 +89,8 @@ describe('auto-rows', () => {
   });
 
   it('pad fits inside the canvas, keeps aspect and centres the block', () => {
-    const c = { width: W, height: 1000 };
-    const r = arrangeFrames([1, 1, 1, 1, 0.5, 0.5], c, opts({ resizeCanvas: false, fit: 'pad' }));
+    const c = { x: 0, y: 0, width: W, height: 1000 };
+    const r = arrangeFrames([1, 1, 1, 1, 0.5, 0.5], c, opts({ resizeFrame: false, fit: 'pad' }));
     expect(r.height).toBe(1000);
     r.frames.forEach((f, i) => close(f.w / f.h, [1, 1, 1, 1, 0.5, 0.5][i]));
     const x0 = Math.min(...r.frames.map((f) => f.x)), x1 = Math.max(...r.frames.map((f) => f.x + f.w));
@@ -118,7 +118,7 @@ describe('grid templates', () => {
   for (const [t, r, c] of dims) {
     it(`${t}: ${r * c} equal cells, gaps and margins, keeps canvas height`, () => {
       const n = r * c;
-      const res = arrangeFrames(Array(n).fill(1.5), canvas, opts({ template: t, resizeCanvas: false }));
+      const res = arrangeFrames(Array(n).fill(1.5), canvas, opts({ template: t, resizeFrame: false }));
       expect(templateCells(t as Exclude<Template, 'auto-rows'>, n)).toBe(n);
       expect(res.placed).toBe(n);
       expect(res.height).toBe(2250);
@@ -129,7 +129,7 @@ describe('grid templates', () => {
         expect(f.rotation).toBe(0);
       });
     });
-    it(`${t}: resizeCanvas makes cells match the average aspect`, () => {
+    it(`${t}: resizeFrame makes cells match the average aspect`, () => {
       const res = arrangeFrames(Array(r * c).fill(0.8), canvas, opts({ template: t }));
       res.frames.forEach((f) => close(f.w / f.h, 0.8));
       close(res.height, Math.max(...res.frames.map((f) => f.y + f.h)) + 48);
@@ -148,7 +148,7 @@ describe('grid templates', () => {
   });
 
   it('big-left: left 2/3 full height, two stacked on the right', () => {
-    const res = arrangeFrames([1, 1, 1], canvas, opts({ template: 'big-left', resizeCanvas: false }));
+    const res = arrangeFrames([1, 1, 1], canvas, opts({ template: 'big-left', resizeFrame: false }));
     const [a, b, c] = res.frames;
     const iw = W - 96, ih = 2250 - 96;
     close(a.x, 48); close(a.y, 48); close(a.h, ih); close(a.w, ((iw - 24) * 2) / 3);
@@ -157,7 +157,7 @@ describe('grid templates', () => {
   });
 
   it('big-top: top 2/3 full width, two side by side below', () => {
-    const res = arrangeFrames([1, 1, 1], canvas, opts({ template: 'big-top', resizeCanvas: false }));
+    const res = arrangeFrames([1, 1, 1], canvas, opts({ template: 'big-top', resizeFrame: false }));
     const [a, b, c] = res.frames;
     const iw = W - 96, ih = 2250 - 96;
     close(a.x, 48); close(a.y, 48); close(a.w, iw); close(a.h, ((ih - 24) * 2) / 3);
@@ -165,7 +165,7 @@ describe('grid templates', () => {
     close(c.x + c.w, W - 48); close(b.y + b.h, 2250 - 48); close(b.w, c.w);
   });
 
-  it('big-left/big-top with resizeCanvas: small cells match the average aspect', () => {
+  it('big-left/big-top with resizeFrame: small cells match the average aspect', () => {
     for (const t of ['big-left', 'big-top'] as const) {
       const res = arrangeFrames([1.5, 1.5, 1.5], canvas, opts({ template: t }));
       close(res.frames[1].w / res.frames[1].h, 1.5);
@@ -186,40 +186,39 @@ describe('grid templates', () => {
   });
 });
 
-describe('fitCanvasToContent', () => {
-  it('union of rotated bounds plus margin spans exactly the width', () => {
-    const frames: FrameRect[] = [
-      { x: 100, y: 100, w: 400, h: 200, rotation: 0 },
-      { x: 700, y: 300, w: 300, h: 300, rotation: 45 },
-      { x: 200, y: 900, w: 500, h: 100, rotation: 90 },
-    ];
-    const r = fitCanvasToContent(frames, 50, 3000);
-    const bs = r.frames.map(rotatedBounds);
-    const x0 = Math.min(...bs.map((b) => b.x)), x1 = Math.max(...bs.map((b) => b.x + b.w));
-    const y0 = Math.min(...bs.map((b) => b.y)), y1 = Math.max(...bs.map((b) => b.y + b.h));
-    close(x0, 50); close(x1, 2950); close(y0, 50); close(y1 + 50, r.height);
-    // rotation preserved, uniform scale
-    r.frames.forEach((f, i) => { expect(f.rotation).toBe(frames[i].rotation); close(f.w / f.h, frames[i].w / frames[i].h); });
-    const s = r.frames[0].w / frames[0].w;
-    r.frames.forEach((f, i) => close(f.w, frames[i].w * s));
-  });
-  it('empty input', () => {
-    expect(fitCanvasToContent([], 10, 3000).frames).toEqual([]);
+describe('region offset', () => {
+  it('frames are translated by region.x/y, everything else identical', () => {
+    for (const t of ['auto-rows', '2x2', 'big-left'] as Template[]) {
+      for (const resizeFrame of [true, false]) {
+        const a = arrangeFrames([1.5, 1, 0.7, 1.2], canvas, opts({ template: t, resizeFrame }));
+        const b = arrangeFrames([1.5, 1, 0.7, 1.2], { ...canvas, x: -500, y: 1234 }, opts({ template: t, resizeFrame }));
+        expect(b.height).toBe(a.height);
+        expect(b.placed).toBe(a.placed);
+        b.frames.forEach((f, i) => {
+          close(f.x, a.frames[i].x - 500); close(f.y, a.frames[i].y + 1234);
+          close(f.w, a.frames[i].w); close(f.h, a.frames[i].h);
+        });
+      }
+    }
   });
 });
 
 describe('defaultPhotoFrame', () => {
-  it('width/3, centred, aspect kept', () => {
-    const f = defaultPhotoFrame(1.5, canvas, 0);
-    close(f.w, 1000); close(f.h, 1000 / 1.5); close(f.x + f.w / 2, W / 2); close(f.y + f.h / 2, 1125);
+  it('900 wide for landscape, centred on the point, aspect kept', () => {
+    const f = defaultPhotoFrame(1.5, { x: 700, y: -200 }, 0);
+    close(f.w, 900); close(f.h, 600); close(f.x + f.w / 2, 700); close(f.y + f.h / 2, -200);
     expect(f.rotation).toBe(0);
   });
-  it('cascades +60,+60 per index', () => {
-    const a = defaultPhotoFrame(1.5, canvas, 0), b = defaultPhotoFrame(1.5, canvas, 3);
-    close(b.x - a.x, 180); close(b.y - a.y, 180); close(b.w, a.w);
+  it('portrait: long side capped at 900', () => {
+    const f = defaultPhotoFrame(0.5, { x: 0, y: 0 }, 0);
+    close(f.h, 900); close(f.w, 450); close(f.x, -225); close(f.y, -450);
+    const sq = defaultPhotoFrame(1, { x: 0, y: 0 }, 0);
+    close(sq.w, 900); close(sq.h, 900);
   });
-  it('shrinks very tall photos to fit inside the canvas', () => {
-    const f = defaultPhotoFrame(0.1, { width: W, height: 2000 }, 0);
-    close(f.h, 2000); close(f.w, 200); close(f.y, 0);
+  it('cascades +60,+60 per index; invalid aspect falls back to 4:3', () => {
+    const a = defaultPhotoFrame(1.5, { x: 0, y: 0 }, 0), b = defaultPhotoFrame(1.5, { x: 0, y: 0 }, 3);
+    close(b.x - a.x, 180); close(b.y - a.y, 180); close(b.w, a.w);
+    const n = defaultPhotoFrame(NaN, { x: 0, y: 0 }, 0);
+    close(n.w / n.h, 4 / 3);
   });
 });

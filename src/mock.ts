@@ -37,34 +37,138 @@ function fileFor(path: string): File {
 
 const decode = (f: Blob) => createImageBitmap(f, { imageOrientation: 'from-image' });
 
+// ---------- header-only probing (like the Rust import: no full decode) ----------
+const u16 = (d: DataView, o: number, le: boolean) => d.getUint16(o, le);
+const u32 = (d: DataView, o: number, le: boolean) => d.getUint32(o, le);
+
+/** EXIF orientation from a TIFF block starting at `t` (1 when absent). */
+function exifOrientation(d: DataView, t: number): number {
+  const le = u16(d, t, false) === 0x4949;
+  const ifd = t + u32(d, t + 4, le);
+  const n = u16(d, ifd, le);
+  for (let i = 0; i < n; i++) {
+    const e = ifd + 2 + i * 12;
+    if (u16(d, e, le) === 0x0112) return u16(d, e + 8, le);
+  }
+  return 1;
+}
+
+/** Pixel size (after EXIF orientation) from the file header, or null when the format isn't recognised. */
+export function probeHeader(buf: ArrayBuffer): { width: number; height: number } | null {
+  const d = new DataView(buf);
+  try {
+    if (d.byteLength > 24 && u32(d, 0, false) === 0x89504e47) return { width: u32(d, 16, false), height: u32(d, 20, false) };
+    if (d.byteLength > 4 && u16(d, 0, false) === 0xffd8) {
+      let o = 2, orient = 1;
+      while (o + 9 < d.byteLength) {
+        if (d.getUint8(o) !== 0xff) return null;
+        const m = d.getUint8(o + 1);
+        if (m === 0xff) { o++; continue; }
+        const len = u16(d, o + 2, false);
+        if (m === 0xe1 && u32(d, o + 4, false) === 0x45786966) orient = exifOrientation(d, o + 10);   // "Exif"
+        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+          const h = u16(d, o + 5, false), w = u16(d, o + 7, false);
+          return orient >= 5 && orient <= 8 ? { width: h, height: w } : { width: w, height: h };
+        }
+        o += 2 + len;
+      }
+    }
+  } catch { /* truncated / odd header → fall back to decoding */ }
+  return null;
+}
+
 export async function importImages(paths: string[]): Promise<ImportResult[]> {
   return Promise.all(paths.map(async (path): Promise<ImportResult> => {
     try {
       const f = fileFor(path);
-      const bmp = await decode(f);
-      const r: ImportResult = { path, asset: { path, name: f.name, width: bmp.width, height: bmp.height } };
-      bmp.close();
-      return r;
+      let dims = probeHeader(await f.slice(0, 512 * 1024).arrayBuffer());
+      if (!dims) {
+        const bmp = await decode(f);
+        dims = { width: bmp.width, height: bmp.height };
+        bmp.close();
+      }
+      return { path, asset: { path, name: f.name, width: dims.width, height: dims.height } };
     } catch (e) {
       return { path, error: `Not a readable image: ${baseName(path)} (${e instanceof Error ? e.message : String(e)})` };
     }
   }));
 }
 
+// ---------- previews: one decode per file produces both standard sizes (like the Rust cache) ----------
+// Decode + downscale + JPEG encode run in a small worker pool so the UI thread never blocks
+// (createImageBitmap with resize options and canvas encoding both block the main thread in Chromium).
+const STD_SIZES = [256, 2048];
+const previewCache = new Map<string, Promise<Map<number, Blob>>>();
+
+const WORKER_SRC = `
+self.onmessage = async (e) => {
+  const { id, file, sizes } = e.data;
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const out = {};
+    let src = bmp;
+    for (const s of [...sizes].sort((a, b) => b - a)) {
+      const k = Math.min(1, s / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
+      const c = new OffscreenCanvas(w, h);
+      const g = c.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(src, 0, 0, w, h);
+      out[s] = await c.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
+      src = c;
+    }
+    bmp.close();
+    self.postMessage({ id, out });
+  } catch (err) {
+    self.postMessage({ id, error: String(err && err.message || err) });
+  }
+};`;
+
+let workers: Worker[] | null = null;
+let workerSeq = 0;
+const pendingJobs = new Map<number, { resolve(m: Map<number, Blob>): void; reject(e: Error): void }>();
+
+function pool(): Worker[] {
+  if (!workers) {
+    const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+    const n = Math.max(1, Math.min(6, navigator.hardwareConcurrency || 4));
+    workers = Array.from({ length: n }, () => {
+      const w = new Worker(url);
+      w.onmessage = (e: MessageEvent<{ id: number; out?: Record<number, Blob>; error?: string }>) => {
+        const job = pendingJobs.get(e.data.id);
+        if (!job) return;
+        pendingJobs.delete(e.data.id);
+        if (e.data.error || !e.data.out) job.reject(new Error(e.data.error ?? 'Preview failed'));
+        else job.resolve(new Map(Object.entries(e.data.out).map(([k, v]) => [Number(k), v])));
+      };
+      return w;
+    });
+  }
+  return workers;
+}
+
+function previewSet(path: string, sizes: number[]): Promise<Map<number, Blob>> {
+  const key = path + '|' + sizes.join(',');
+  let p = previewCache.get(key);
+  if (!p) {
+    p = new Promise<Map<number, Blob>>((resolve, reject) => {
+      const file = fileFor(path);
+      const id = ++workerSeq;
+      pendingJobs.set(id, { resolve, reject });
+      const ws = pool();
+      ws[id % ws.length].postMessage({ id, file, sizes });
+    });
+    p.catch(() => previewCache.delete(key));
+    previewCache.set(key, p);
+  }
+  return p;
+}
+
 /** Object URL of a downscaled JPEG (long edge <= maxEdge), like the Rust preview. */
 export async function previewUrl(path: string, maxEdge: number): Promise<string> {
-  const f = fileFor(path);
-  const bmp = await decode(f);
-  const k = Math.min(1, maxEdge / Math.max(bmp.width, bmp.height));
-  if (k >= 1) { bmp.close(); return URL.createObjectURL(f); }
-  const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(bmp.width * k));
-  c.height = Math.max(1, Math.round(bmp.height * k));
-  c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height);
-  bmp.close();
-  const blob = await new Promise<Blob | null>(res => c.toBlob(res, 'image/jpeg', 0.85));
-  if (!blob) throw new Error('Preview encoding failed');
-  return URL.createObjectURL(blob);
+  const sizes = STD_SIZES.includes(maxEdge) ? STD_SIZES : [maxEdge];
+  const set = await previewSet(path, sizes);
+  return URL.createObjectURL(set.get(maxEdge)!);
 }
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -143,8 +247,12 @@ export async function exportCollage(req: ExportRequest): Promise<ExportResult> {
   const c = document.createElement('canvas');
   c.width = W; c.height = H;
   const ctx = c.getContext('2d')!;
-  ctx.fillStyle = req.background;
-  ctx.fillRect(0, 0, W, H);
+  // "transparent" (also "" / "none") keeps alpha for PNG/WebP; JPEG flattens onto white (like Rust).
+  const transparent = ['transparent', '', 'none'].includes(req.background.trim().toLowerCase());
+  if (!transparent || req.format === 'jpeg') {
+    ctx.fillStyle = transparent ? '#ffffff' : req.background;
+    ctx.fillRect(0, 0, W, H);
+  }
   ctx.imageSmoothingQuality = 'high';
   const total = req.layers.length;
   const emit = (done: number) => progressListeners.forEach(cb => cb(done, total));

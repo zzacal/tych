@@ -1,14 +1,14 @@
-// Left photo tray: every imported asset. Click adds one more instance of the photo at the canvas centre;
+// Left photo tray: every imported asset. Click adds one more instance of the photo at the view centre;
 // pointer-drag onto the canvas places it at the drop point; Alt+drop onto a photo replaces that photo.
 // Uses pointer events, NOT HTML5 drag-and-drop (Tauri's native file-drop handler disables it on Windows).
 import { actions, getItem, getProject, subscribe } from './store';
-import { previewUrl } from './api';
-import { DOC_WIDTH, type Asset } from './model';
+import type { Asset } from './model';
 
 export interface TrayDropTarget {
   clientToDoc(clientX: number, clientY: number): { x: number; y: number };
   hitTest(clientX: number, clientY: number): string | null;
   setDropHighlight(clientX: number | null, clientY?: number): void;
+  viewCenter(): { x: number; y: number };
 }
 
 export interface TrayOptions {
@@ -16,6 +16,8 @@ export interface TrayOptions {
   canvas: () => TrayDropTarget | null;
   relink(assetId: string): void;
   remove(assetId: string): void;
+  /** Queued (bounded-concurrency, high-priority) 256 px thumbnail → object URL. */
+  loadThumb(path: string): Promise<string>;
 }
 
 const DRAG_THRESHOLD = 4;
@@ -85,7 +87,10 @@ export function createTray(el: HTMLElement, opts: TrayOptions) {
           if (!cancelled) drop(assetId, e.clientX, e.clientY, e.altKey);
         } else if (!cancelled) {
           if (t.missing) opts.relink(assetId);
-          else actions.placeAsset(assetId, DOC_WIDTH / 2, getProject().canvas.height / 2);
+          else {
+            const c = opts.canvas()?.viewCenter() ?? { x: 0, y: 0 };
+            actions.placeAsset(assetId, c.x, c.y);
+          }
         }
       };
       const up = (e: PointerEvent) => end(e, false);
@@ -100,12 +105,12 @@ export function createTray(el: HTMLElement, opts: TrayOptions) {
   function loadThumb(t: Thumb, a: Asset) {
     t.path = a.path;
     if (a.missing) return;
-    previewUrl(a.path, 256).then(url => {
+    opts.loadThumb(a.path).then(url => {
       if (thumbs.get(a.id) !== t || t.path !== a.path) { URL.revokeObjectURL(url); return; }
       if (t.url) URL.revokeObjectURL(t.url);
       t.url = url;
       t.img.src = url;
-    }).catch(() => { t.el.classList.add('missing'); });
+    }).catch(e => { if (!(e instanceof Error && e.name === 'AbortError')) t.el.classList.add('missing'); });
   }
 
   function makeThumb(a: Asset): Thumb {

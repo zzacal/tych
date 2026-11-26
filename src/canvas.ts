@@ -1,9 +1,10 @@
-// Konva-based freeform editor canvas (v2). Draws the project via render.ts (nodes reused by item id) and
-// handles selection / marquee / move with snapping / Transformer resize+rotate / crop mode / in-place text
-// editing / view zoom+pan. Owner: canvas worker. See CONTRACT.md § Canvas.
+// Konva-based freeform editor canvas (v3: infinite workspace, optional frame). Draws the project via render.ts
+// (nodes reused by item id) and handles selection / marquee / move + resize snapping / Transformer resize+rotate
+// (Ctrl/Cmd = keep ratio on every anchor) / frame editing / crop mode / in-place text editing / view zoom+pan.
+// Owner: canvas worker. See CONTRACT.md § Canvas and § v3 Canvas.
 import Konva from 'konva';
-import { DOC_WIDTH, photoPlacement, rotatedBounds } from './model';
-import type { FrameRect, Item } from './model';
+import { contentBounds, exportRegion, photoPlacement, rotatedBounds } from './model';
+import type { CanvasFrame, FrameRect, Item } from './model';
 import { actions, getItem, getProject, getUI, subscribe } from './store';
 import { buildItemNode, updateItemNode, type RenderCtx } from './render';
 
@@ -12,6 +13,8 @@ export interface CanvasApi {
   fitView(): void;
   zoomBy(f: number): void;
   zoomTo100(): void;
+  /** Document coordinates of the viewport centre. */
+  viewCenter(): { x: number; y: number };
   clientToDoc(clientX: number, clientY: number): { x: number; y: number };
   hitTest(clientX: number, clientY: number): string | null;
   setDropHighlight(clientX: number | null, clientY?: number): void;
@@ -20,6 +23,11 @@ export interface CanvasApi {
 
 type Box = { x: number; y: number; w: number; h: number };
 type Pt = { x: number; y: number };
+/** Konva Transformer bound box: absolute (stage) px, rotation in radians. */
+type TBox = { x: number; y: number; width: number; height: number; rotation: number };
+/** One local axis of a box being resized (local coords in absolute px, relative to the start box's top-left). */
+interface Axis { lo: number; hi: number; size0: number; moving: 'lo' | 'hi' | null; vec: Pt }
+interface Resize { kind: 'items' | 'frame'; start: TBox | null; exclude: Set<string>; ratio: boolean }
 
 const ACCENT = '#2b7cff';
 const GUIDE = '#ff00aa';
@@ -29,24 +37,26 @@ const SNAP_PX = 6;
 const DRAG_THRESHOLD_PX = 3;
 const MIN_SIZE = 20;
 const ROT_SNAPS = Array.from({ length: 24 }, (_, i) => i * 15);
-const CORNERS = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right']);
+const ANCHORS = ['top-left', 'top-center', 'top-right', 'middle-left', 'middle-right', 'bottom-left', 'bottom-center', 'bottom-right'];
+const EMPTY_FIT: Box = { x: 0, y: 0, w: 3000, h: 2250 };
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const normRot = (r: number) => { let v = r % 360; if (v < 0) v += 360; if (Math.abs(v - 360) < 1e-9) v = 0; return Math.round(v * 1e6) / 1e6; };
+/** Drop float noise from baked transforms (snapped values stay exact). */
+const r6 = (v: number) => Math.round(v * 1e6) / 1e6;
 const unionBox = (bs: Box[]): Box | null => {
   if (!bs.length) return null;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const b of bs) { x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 };
-/** Rough luminance test for #rgb / #rrggbb colours (anything else counts as light). */
-function isDarkColor(c: string): boolean {
-  let h = c.trim().replace('#', '');
-  if (h.length === 3) h = h.split('').map(ch => ch + ch).join('');
-  if (!/^[0-9a-f]{6}/i.test(h)) return false;
-  const n = parseInt(h.slice(0, 6), 16);
-  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+function checkerCanvas(): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = c.height = 16;
+  const g = c.getContext('2d')!;
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, 16, 16);
+  g.fillStyle = '#cccccc'; g.fillRect(0, 0, 8, 8); g.fillRect(8, 8, 8, 8);
+  return c;
 }
 const intersects = (a: Box, b: Box) => a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
 
@@ -87,6 +97,7 @@ type Drag =
   | { mode: 'move'; pointerId: number; s0: Pt; p0: Pt; started: boolean; frames: { id: string; frame: FrameRect }[]; bounds: Box; key: string }
   | { mode: 'marquee'; pointerId: number; s0: Pt; started: boolean; base: string[]; additive: boolean }
   | { mode: 'crop'; pointerId: number; id: string; p0: Pt; ox: number; oy: number; key: string }
+  | { mode: 'frame'; pointerId: number; s0: Pt; p0: Pt; started: boolean; f0: CanvasFrame; key: string }
   | { mode: 'view'; pointerId: number; sx: number; sy: number; vx: number; vy: number };
 
 interface Editor { id: string; ta: HTMLTextAreaElement }
@@ -111,27 +122,31 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const uiLayer = new Konva.Layer();
   stage.add(docLayer, uiLayer);
 
-  // --- doc layer (view-transformed): canvas bg, items, dim overlay, canvas border
+  // --- doc layer (view-transformed): optional frame bg, items, dim overlay around the frame, frame border.
+  // Unconstrained: no canvas rect at all — the pasteboard is infinite (host background).
   const docRoot = new Konva.Group({ listening: false });
-  const canvasBg = new Konva.Rect({ x: 0, y: 0, listening: false });
+  const checker = checkerCanvas();
+  const frameBg = new Konva.Rect({ x: 0, y: 0, listening: false, visible: false });
   const itemsGroup = new Konva.Group({ listening: false });
-  const docSize = { w: DOC_WIDTH, h: 1 };
+  const frameBox: Box = { x: 0, y: 0, w: 0, h: 0 };
   const dim = new Konva.Shape({
     listening: false,
+    visible: false,
     sceneFunc: (c) => {
-      const g = c._context, B = 1e6;
+      const g = c._context;
+      const B = Math.max(1e6, Math.abs(frameBox.x) + Math.abs(frameBox.y) + frameBox.w + frameBox.h + 1e6);
       g.save();
       g.beginPath();
       g.rect(-B, -B, 2 * B, 2 * B);
-      g.rect(0, 0, docSize.w, docSize.h);
+      g.rect(frameBox.x, frameBox.y, frameBox.w, frameBox.h);
       g.fillStyle = pasteColor();
       g.globalAlpha = 0.72;
       g.fill('evenodd');
       g.restore();
     },
   });
-  const canvasBorder = new Konva.Rect({ x: 0, y: 0, stroke: 'rgba(0,0,0,0.25)', strokeWidth: 1, strokeScaleEnabled: false, listening: false });
-  docRoot.add(canvasBg, itemsGroup, dim, canvasBorder);
+  const frameBorder = new Konva.Rect({ x: 0, y: 0, stroke: 'rgba(0,0,0,0.3)', strokeWidth: 1, strokeScaleEnabled: false, listening: false, visible: false });
+  docRoot.add(frameBg, itemsGroup, dim, frameBorder);
   docLayer.add(docRoot);
 
   // --- ui layer: doc-space overlays (guides, crop outline, drop highlight) + screen-space ones (transformer, marquee)
@@ -139,17 +154,23 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const guides = new Konva.Group({ listening: false });
   const cropOutline = new Konva.Rect({ stroke: ACCENT, strokeWidth: 2, strokeScaleEnabled: false, listening: false, visible: false });
   const dropOutline = new Konva.Rect({ stroke: ACCENT, strokeWidth: 3, strokeScaleEnabled: false, listening: false, visible: false });
-  uiDoc.add(guides, cropOutline, dropOutline);
+  // frame proxy: the node the frame Transformer edits (doc units, inside the view-transformed uiDoc)
+  const frameProxy = new Konva.Rect({ x: 0, y: 0, width: 1, height: 1, listening: false, visible: false });
+  uiDoc.add(frameProxy, guides, cropOutline, dropOutline);
+  // implied export region when unconstrained: thin dashed outline in screen space (constant dash length)
+  const regionOutline = new Konva.Rect({ stroke: 'rgba(0,0,0,0.55)', strokeWidth: 1, dash: [6, 4], listening: false, visible: false });
   const marquee = new Konva.Rect({ stroke: ACCENT, strokeWidth: 1, dash: [4, 3], fill: 'rgba(43,124,255,0.08)', listening: false, visible: false });
   const emptyText = new Konva.Text({
     text: 'Drop photos here, or use Add photos', fontSize: 16, fontFamily: 'system-ui, sans-serif',
     fill: '#333', opacity: 0.7, align: 'center', verticalAlign: 'middle', listening: false, visible: false,
   });
   const view = { scale: 1, x: 0, y: 0, userZoomed: false };
-  const tr = new Konva.Transformer({
+  // Ratio lock and snapping are done entirely in boundBoxFunc (resizeBox): Konva's keepRatio only covers corners
+  // and reads Shift, so it is off and Konva just proposes the free box that follows the pointer.
+  const tr: Konva.Transformer = new Konva.Transformer({
     rotateEnabled: true,
-    enabledAnchors: ['top-left', 'top-center', 'top-right', 'middle-left', 'middle-right', 'bottom-left', 'bottom-center', 'bottom-right'],
-    keepRatio: true,            // Konva applies keepRatio to corner anchors only; side anchors stay free
+    enabledAnchors: ANCHORS,
+    keepRatio: false,
     shiftBehavior: 'none',      // Shift must not force ratio / 15° steps; we clear rotationSnaps on Shift instead
     rotationSnaps: ROT_SNAPS,
     rotationSnapTolerance: 5,
@@ -160,13 +181,24 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     anchorFill: '#ffffff',
     borderStroke: ACCENT,
     rotateAnchorOffset: 24,
-    boundBoxFunc: (oldBox, newBox) => {
-      const m = MIN_SIZE * view.scale;
-      if (Math.abs(newBox.width) < m || Math.abs(newBox.height) < m) return oldBox;
-      return newBox;
-    },
+    boundBoxFunc: (oldBox, newBox): TBox => resizeBox(tr, oldBox, newBox),
   });
-  uiLayer.add(uiDoc, tr, marquee, emptyText);
+  const frameTr: Konva.Transformer = new Konva.Transformer({
+    rotateEnabled: false,
+    enabledAnchors: ANCHORS,
+    keepRatio: false,
+    shiftBehavior: 'none',
+    flipEnabled: false,
+    ignoreStroke: true,
+    anchorSize: 10,
+    anchorStroke: '#222222',
+    anchorFill: '#ffffff',
+    borderStroke: '#222222',
+    borderDash: [5, 3],
+    visible: false,
+    boundBoxFunc: (oldBox, newBox): TBox => resizeBox(frameTr, oldBox, newBox),
+  });
+  uiLayer.add(uiDoc, regionOutline, tr, frameTr, marquee, emptyText);
 
   const nodes = new Map<string, Konva.Group>();
   const nodeKeys = new Map<string, string>();
@@ -177,7 +209,10 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   let editor: Editor | null = null;
   let opening: string | null = null;
   let drop: { x: number; y: number } | null = null;
-  let spaceDown = false, altDown = false, shiftDown = false;
+  let spaceDown = false, altDown = false, shiftDown = false, ctrlDown = false;
+  let rs: Resize | null = null;
+  let lastMouse: { x: number; y: number } | null = null;
+  let fitKey = '';
   let suppress = 0, pendingRender = false;
   let gesture = 0;
   let trKey = '';
@@ -186,14 +221,25 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   let trIds = '';
 
   // ---------------- view ----------------
-  function docH() { return Math.max(1, getProject().canvas.height); }
+  function fitBounds(): Box {
+    const p = getProject();
+    const parts: Box[] = [];
+    const cb = contentBounds(p.items);
+    if (cb) parts.push(cb);
+    if (p.canvas.frame) parts.push(p.canvas.frame);
+    return unionBox(parts) ?? EMPTY_FIT;
+  }
+  /** Auto-fit (while the user hasn't zoomed/panned) only when items are added/removed or the frame toggles. */
+  const currentFitKey = () => { const p = getProject(); return p.items.map(it => it.id).join(',') + '|' + (p.canvas.frame ? 1 : 0); };
   function computeFit() {
     const cw = stage.width(), ch = stage.height();
-    const W = DOC_WIDTH, H = docH();
-    const s = clamp(Math.min((cw - FIT_PAD) / W, (ch - FIT_PAD) / H), MIN_VIEW, MAX_VIEW);
+    const b = fitBounds();
+    const W = Math.max(1, b.w), H = Math.max(1, b.h);
+    const s = clamp(Math.min((cw - 2 * FIT_PAD) / W, (ch - 2 * FIT_PAD) / H), MIN_VIEW, MAX_VIEW);
     view.scale = s > 0 ? s : MIN_VIEW;
-    view.x = (cw - W * view.scale) / 2;
-    view.y = (ch - H * view.scale) / 2;
+    view.x = cw / 2 - (b.x + W / 2) * view.scale;
+    view.y = ch / 2 - (b.y + H / 2) * view.scale;
+    fitKey = currentFitKey();
   }
   function fitView() { view.userZoomed = false; computeFit(); render(); }
   function zoomAbout(f: number, px: number, py: number) {
@@ -215,6 +261,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
   const localToDoc = (p: Pt): Pt => ({ x: (p.x - view.x) / view.scale, y: (p.y - view.y) / view.scale });
   const clientToDoc = (cx: number, cy: number) => localToDoc(toLocal(cx, cy));
+  const viewCenter = () => localToDoc({ x: stage.width() / 2, y: stage.height() / 2 });
   function itemAtDoc(p: Pt, filter: (it: Item) => boolean = selectable): Item | null {
     const items = getProject().items;
     for (let i = items.length - 1; i >= 0; i--) {
@@ -224,11 +271,13 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     return null;
   }
   const hitTest = (cx: number, cy: number) => itemAtDoc(clientToDoc(cx, cy))?.id ?? null;
-  function onTransformer(local: Pt): boolean {
+  function onTransformer(local: Pt, t: Konva.Transformer): boolean {
+    if (!t.visible() || !t.nodes().length) return false;
     let n: Konva.Node | null = stage.getIntersection(local);
-    while (n) { if (n === tr) return true; n = n.getParent(); }
+    while (n) { if (n === t) return true; n = n.getParent(); }
     return false;
   }
+  const insideBox = (b: Box, p: Pt) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
 
   // ---------------- drawing ----------------
   function schedule() {
@@ -286,7 +335,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   function syncTransformer(items: readonly Item[]) {
     const ui = getUI();
     const byId = new Map(items.map(it => [it.id, it]));
-    const ids = (ui.cropItem || ui.editingText) ? [] : ui.selection.filter(id => selectable(byId.get(id)) && nodes.has(id));
+    const ids = (ui.cropItem || ui.editingText || ui.editingFrame) ? [] : ui.selection.filter(id => selectable(byId.get(id)) && nodes.has(id));
     const k = ids.join(',');
     if (k !== trIds) { trIds = k; tr.nodes(ids.map(id => nodes.get(id)!)); }
     if (ids.length) {
@@ -306,13 +355,48 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (destroyed) return;
     const project = getProject();
     const ui = getUI();
-    if (!view.userZoomed) computeFit();
-    docSize.h = docH();
+    if (!view.userZoomed && !drag && !rs && fitKey !== currentFitKey()) computeFit();
     host.style.background = pasteColor();
     docRoot.setAttrs({ x: view.x, y: view.y, scaleX: view.scale, scaleY: view.scale });
     uiDoc.setAttrs({ x: view.x, y: view.y, scaleX: view.scale, scaleY: view.scale });
-    canvasBg.setAttrs({ width: DOC_WIDTH, height: docSize.h, fill: project.canvas.background || '#ffffff' });
-    canvasBorder.setAttrs({ width: DOC_WIDTH, height: docSize.h });
+
+    const frame = project.canvas.frame;
+    if (frame) {
+      Object.assign(frameBox, { x: frame.x, y: frame.y, w: frame.w, h: frame.h });
+      const bg = project.canvas.background;
+      frameBg.setAttrs({ x: frame.x, y: frame.y, width: frame.w, height: frame.h, visible: true });
+      if (bg) frameBg.setAttrs({ fill: bg, fillPriority: 'color' });
+      else {
+        frameBg.setAttrs({
+          fillPriority: 'pattern', fillPatternImage: checker as unknown as HTMLImageElement, fillPatternRepeat: 'repeat',
+          fillPatternScaleX: 1 / view.scale, fillPatternScaleY: 1 / view.scale,
+        });
+      }
+      frameBorder.setAttrs({ x: frame.x, y: frame.y, width: frame.w, height: frame.h, visible: true });
+      dim.visible(true);
+      regionOutline.visible(false);
+    } else {
+      frameBg.visible(false); frameBorder.visible(false); dim.visible(false);
+      const reg = exportRegion(project);
+      if (reg) {
+        regionOutline.setAttrs({
+          x: Math.round(view.x + reg.x * view.scale) + 0.5, y: Math.round(view.y + reg.y * view.scale) + 0.5,
+          width: Math.round(reg.w * view.scale), height: Math.round(reg.h * view.scale), visible: true,
+          stroke: dark?.matches ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.55)',
+        });
+      } else regionOutline.visible(false);
+    }
+
+    // frame editing: transformer on the proxy rect
+    if (ui.editingFrame && frame) {
+      frameProxy.setAttrs({ x: frame.x, y: frame.y, width: frame.w, height: frame.h, scaleX: 1, scaleY: 1, rotation: 0 });
+      if (frameTr.nodes()[0] !== frameProxy) frameTr.nodes([frameProxy]);
+      frameTr.visible(true);
+      frameTr.forceUpdate();
+    } else if (frameTr.visible() || frameTr.nodes().length) {
+      frameTr.nodes([]);
+      frameTr.visible(false);
+    }
 
     reconcile(project.items, editor?.id ?? ui.editingText ?? null);
     syncTransformer(project.items);
@@ -320,20 +404,21 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const crop = ui.cropItem ? getItem(ui.cropItem) : undefined;
     if (crop) placeOutline(cropOutline, crop.frame, true); else cropOutline.visible(false);
 
-    // drop highlight: canvas, or (Alt) the photo under the pointer
+    // drop highlight: (Alt) the photo under the pointer, else the frame, else the visible workspace
     if (drop) {
       const target = altDown ? itemAtDoc(drop, it => !it.hidden && !it.locked && it.kind === 'photo') : null;
       if (target) placeOutline(dropOutline, target.frame, false);
-      else placeOutline(dropOutline, { x: 0, y: 0, w: DOC_WIDTH, h: docSize.h, rotation: 0 }, true);
+      else if (frame) placeOutline(dropOutline, { ...frame, rotation: 0 }, true);
+      else {
+        const i = 6 / view.scale, tl = localToDoc({ x: 0, y: 0 });
+        placeOutline(dropOutline, { x: tl.x + i, y: tl.y + i, w: stage.width() / view.scale - 2 * i, h: stage.height() / view.scale - 2 * i, rotation: 0 }, true);
+      }
     } else dropOutline.visible(false);
 
     const empty = project.items.length === 0;
     emptyText.visible(empty);
     if (empty) {
-      emptyText.setAttrs({
-        x: view.x, y: view.y, width: DOC_WIDTH * view.scale, height: docSize.h * view.scale,
-        fill: isDarkColor(project.canvas.background || '#ffffff') ? '#e8e8e8' : '#333333',
-      });
+      emptyText.setAttrs({ x: 0, y: 0, width: stage.width(), height: stage.height(), fill: dark?.matches ? '#e8e8e8' : '#333333' });
     }
 
     syncEditor();
@@ -342,16 +427,23 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
 
   // ---------------- snapping ----------------
-  function snapMove(b: Box, dx: number, dy: number, exclude: Set<string>): { dx: number; dy: number; gx: number[]; gy: number[] } {
-    const thr = SNAP_PX / view.scale;
-    const H = docH();
-    const xs = [0, DOC_WIDTH / 2, DOC_WIDTH], ys = [0, H / 2, H];
-    for (const it of getProject().items) {
-      if (it.hidden || exclude.has(it.id)) continue;
+  /** Snap lines (doc units): other visible items' rotatedBounds edges/centres (+ the frame's edges/centre). */
+  function snapLines(exclude: Set<string>, withFrame: boolean): { xs: number[]; ys: number[] } {
+    const xs: number[] = [], ys: number[] = [];
+    const p = getProject();
+    const f = p.canvas.frame;
+    if (withFrame && f) { xs.push(f.x, f.x + f.w / 2, f.x + f.w); ys.push(f.y, f.y + f.h / 2, f.y + f.h); }
+    for (const it of p.items) {
+      if (it.hidden || exclude.has(it.id) || it.frame.w <= 0 || it.frame.h <= 0) continue;
       const r = rotatedBounds(it.frame);
       xs.push(r.x, r.x + r.w / 2, r.x + r.w);
       ys.push(r.y, r.y + r.h / 2, r.y + r.h);
     }
+    return { xs, ys };
+  }
+  function snapMove(b: Box, dx: number, dy: number, exclude: Set<string>, withFrame = true): { dx: number; dy: number; gx: number[]; gy: number[] } {
+    const thr = SNAP_PX / view.scale;
+    const { xs, ys } = snapLines(exclude, withFrame);
     const axis = (cands: number[], edges: number[], d: number) => {
       let best = Infinity;
       for (const e of edges) for (const c of cands) {
@@ -375,12 +467,114 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     uiLayer.batchDraw();
   }
 
+  // ---------------- resize: ratio lock + snapping (boundBoxFunc) ----------------
+  /**
+   * Recomputes the box from the gesture's start box: the dragged edge(s) follow Konva's free proposal, the opposite
+   * edges stay fixed (Alt: centred). Ratio lock (Ctrl/Cmd on any anchor; item corners always; frame: Shift too)
+   * scales from the dominant axis. Snapping (not with Alt, rotation ≡ 0 mod 90) moves the dragged edge onto snap
+   * lines within SNAP_PX screen px; with ratio lock the snapped axis drives the other.
+   */
+  function resizeBox(t: Konva.Transformer, oldBox: TBox, newBox: TBox): TBox {
+    const anchor = t.getActiveAnchor() ?? '';
+    const m = MIN_SIZE * view.scale;
+    if (!rs || !anchor || anchor === 'rotater') {
+      return Math.abs(newBox.width) < m || Math.abs(newBox.height) < m ? oldBox : newBox;
+    }
+    if (!rs.start) rs.start = { ...oldBox };
+    const s = rs.start;
+    const r = s.rotation, co = Math.cos(r), si = Math.sin(r);
+    const u = { x: co, y: si }, v = { x: -si, y: co };
+    const W0 = s.width, H0 = s.height;
+    const px = newBox.x - s.x, py = newBox.y - s.y;
+    const nl = px * u.x + py * u.y, nt = px * v.x + py * v.y;
+    const mx = anchor.includes('left') ? 'lo' : anchor.includes('right') ? 'hi' : null;
+    const my = anchor.includes('top') ? 'lo' : anchor.includes('bottom') ? 'hi' : null;
+    const corner = !!(mx && my);
+    const centered = altDown;
+    const ratio = ctrlDown || (rs.kind === 'items' ? corner : shiftDown);
+    rs.ratio = ratio;
+    const X: Axis = { lo: 0, hi: W0, size0: W0, moving: mx, vec: u };
+    const Y: Axis = { lo: 0, hi: H0, size0: H0, moving: my, vec: v };
+    if (mx === 'lo') X.lo = nl; else if (mx === 'hi') X.hi = nl + newBox.width;
+    if (my === 'lo') Y.lo = nt; else if (my === 'hi') Y.hi = nt + newBox.height;
+    if (centered) for (const ax of [X, Y]) {
+      if (ax.moving === 'lo') ax.hi = ax.size0 - ax.lo; else if (ax.moving === 'hi') ax.lo = ax.size0 - ax.hi;
+    }
+    const setSize = (ax: Axis, size: number) => {
+      if (centered || !ax.moving) { ax.lo = (ax.size0 - size) / 2; ax.hi = ax.lo + size; }
+      else if (ax.moving === 'lo') ax.lo = ax.hi - size;
+      else ax.hi = ax.lo + size;
+    };
+    const snapOn = !altDown && Math.abs(Math.sin(2 * r)) < 1e-3;
+    const gx: number[] = [], gy: number[] = [];
+    let lines: { xs: number[]; ys: number[] } | null = null;
+    const snapAx = (ax: Axis): boolean => {
+      if (!snapOn || !ax.moving) return false;
+      lines ??= snapLines(rs!.exclude, rs!.kind === 'items');
+      // a local axis of a 0/90/180/270° box is parallel to doc x or doc y
+      const isX = Math.abs(ax.vec.x) > 0.5;
+      const sign = Math.sign(isX ? ax.vec.x : ax.vec.y);
+      const origin = isX ? s.x : s.y, vo = isX ? view.x : view.y;
+      const val = ax[ax.moving];
+      let best: { local: number; doc: number } | null = null;
+      for (const d of isX ? lines.xs : lines.ys) {
+        const local = (d * view.scale + vo - origin) * sign;
+        const dist = Math.abs(local - val);
+        if (dist <= SNAP_PX && (!best || dist < Math.abs(best.local - val))) best = { local, doc: d };
+      }
+      if (!best) return false;
+      ax[ax.moving] = best.local;
+      (isX ? gx : gy).push(best.doc);
+      return true;
+    };
+    if (!ratio) {
+      for (const ax of [X, Y]) {
+        if (!ax.moving) continue;
+        const snapped = snapAx(ax);
+        if (ax.hi - ax.lo < m) {
+          setSize(ax, m);
+          if (snapped) (Math.abs(ax.vec.x) > 0.5 ? gx : gy).pop();
+        }
+      }
+    } else {
+      let drv: Axis, oth: Axis;
+      if (corner) {
+        const sx = (X.hi - X.lo) / W0, sy = (Y.hi - Y.lo) / H0;
+        [drv, oth] = Math.abs(sx - 1) >= Math.abs(sy - 1) ? [X, Y] : [Y, X];
+      } else [drv, oth] = mx ? [X, Y] : [Y, X];
+      if (!snapAx(drv) && corner && snapAx(oth)) [drv, oth] = [oth, drv];
+      let k = (drv.hi - drv.lo) / drv.size0;
+      const kmin = Math.max(m / W0, m / H0);
+      if (!(k >= kmin)) { k = kmin; gx.length = 0; gy.length = 0; }
+      setSize(drv, k * drv.size0);
+      setSize(oth, k * oth.size0);
+    }
+    drawGuides(gx, gy);
+    return {
+      x: s.x + X.lo * u.x + Y.lo * v.x, y: s.y + X.lo * u.y + Y.lo * v.y,
+      width: X.hi - X.lo, height: Y.hi - Y.lo, rotation: r,
+    };
+  }
+  /** Re-run the active transform with the current modifier state (Ctrl/Shift/Alt pressed mid-drag). */
+  function refreshTransform() {
+    if (!rs || !lastMouse) return;
+    const init = (dx: number): MouseEventInit => ({
+      clientX: lastMouse!.x + dx, clientY: lastMouse!.y, bubbles: true,
+      ctrlKey: ctrlDown, metaKey: false, shiftKey: shiftDown, altKey: altDown,
+    });
+    window.dispatchEvent(new MouseEvent('mousemove', init(1)));
+    window.dispatchEvent(new MouseEvent('mousemove', init(0)));
+  }
+
   // ---------------- transformer → frames ----------------
-  tr.on('transformstart', () => { trKey = `transform:${++gesture}`; });
+  tr.on('transformstart', () => {
+    trKey = `transform:${++gesture}`;
+    rs = { kind: 'items', start: null, exclude: new Set(tr.nodes().map(n => n.id())), ratio: false };
+  });
   tr.on('transform', (e) => {
     const ns = tr.nodes();
     if (e.target !== ns[ns.length - 1]) return; // Konva fires once per node; bake once per step
-    const corner = CORNERS.has(tr.getActiveAnchor() ?? '');
+    const scaleFont = !!rs?.ratio && tr.getActiveAnchor() !== 'rotater';
     const updates: { id: string; frame: FrameRect }[] = [];
     const fonts: { id: string; fontSize: number }[] = [];
     for (const n of ns) {
@@ -391,15 +585,30 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       const w = Math.max(MIN_SIZE, f.w * sx), h = Math.max(MIN_SIZE, f.h * sy);
       const cx = n.x(), cy = n.y();
       n.setAttrs({ scaleX: 1, scaleY: 1, skewX: 0, skewY: 0, offsetX: w / 2, offsetY: h / 2 });
-      updates.push({ id: it.id, frame: { x: cx - w / 2, y: cy - h / 2, w, h, rotation: normRot(n.rotation()) } });
-      if (it.kind === 'text' && it.text && corner && Math.abs(sy - 1) > 1e-9) fonts.push({ id: it.id, fontSize: Math.max(1, it.text.fontSize * sy) });
+      updates.push({ id: it.id, frame: { x: r6(cx - w / 2), y: r6(cy - h / 2), w: r6(w), h: r6(h), rotation: normRot(n.rotation()) } });
+      if (it.kind === 'text' && it.text && scaleFont && Math.abs(sy - 1) > 1e-9) fonts.push({ id: it.id, fontSize: Math.max(1, it.text.fontSize * sy) });
     }
     batch(() => {
       for (const f of fonts) actions.updateItem(f.id, { text: { fontSize: f.fontSize } }, trKey || true);
       if (updates.length) actions.setFrames(updates, trKey || true);
     });
   });
-  tr.on('transformend', () => { trKey = ''; render(); });
+  tr.on('transformend', () => { trKey = ''; rs = null; guides.destroyChildren(); render(); });
+
+  // frame editing transformer → actions.setFrame
+  let frameKey = '';
+  frameTr.on('transformstart', () => {
+    frameKey = `frame:${++gesture}`;
+    rs = { kind: 'frame', start: null, exclude: new Set(), ratio: false };
+  });
+  frameProxy.on('transform', () => {
+    const w = Math.max(MIN_SIZE, frameProxy.width() * Math.abs(frameProxy.scaleX()));
+    const h = Math.max(MIN_SIZE, frameProxy.height() * Math.abs(frameProxy.scaleY()));
+    const x = frameProxy.x(), y = frameProxy.y();
+    frameProxy.setAttrs({ scaleX: 1, scaleY: 1, width: w, height: h, rotation: 0 });
+    actions.setFrame({ x: r6(x), y: r6(y), w: r6(w), h: r6(h) }, frameKey || true);
+  });
+  frameTr.on('transformend', () => { frameKey = ''; rs = null; guides.destroyChildren(); render(); });
 
   // ---------------- text editor overlay ----------------
   function finishEdit(commit: boolean) {
@@ -489,9 +698,19 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       return;
     }
     if (e.button !== 0) return;
-    if (tr.visible() && tr.nodes().length && onTransformer(local)) return; // anchor / rotater: Konva handles it
     const p = localToDoc(local);
     const ui = getUI();
+    if (ui.editingFrame) {
+      // items are not interactive while editing the frame; drag inside the frame moves it
+      if (onTransformer(local, frameTr)) return;
+      const f = getProject().canvas.frame;
+      if (f && insideBox(f, p)) {
+        drag = { mode: 'frame', pointerId: e.pointerId, s0: local, p0: p, started: false, f0: { ...f }, key: `framemove:${++gesture}` };
+        capture(e.pointerId);
+      }
+      return;
+    }
+    if (onTransformer(local, tr)) return; // anchor / rotater: Konva handles it
     if (ui.cropItem) {
       const ci = getItem(ui.cropItem);
       if (ci && !ci.hidden && ci.crop && insideItem(ci, p)) {
@@ -526,6 +745,11 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       if (spaceDown) { setCursor('grab'); return; }
       const ui = getUI();
       const p = localToDoc(local);
+      if (ui.editingFrame) {
+        const f = getProject().canvas.frame;
+        setCursor(f && insideBox(f, p) && !onTransformer(local, frameTr) ? 'move' : '');
+        return;
+      }
       const ci = ui.cropItem ? getItem(ui.cropItem) : undefined;
       setCursor((ci && insideItem(ci, p)) || itemAtDoc(p) ? 'move' : '');
       return;
@@ -575,6 +799,18 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       else uiLayer.batchDraw();
       return;
     }
+    if (d.mode === 'frame') {
+      setCursor('move');
+      const p = localToDoc(local);
+      let dx = p.x - d.p0.x, dy = p.y - d.p0.y;
+      if (!e.altKey) {
+        const sn = snapMove(d.f0, dx, dy, new Set(), false);
+        dx = sn.dx; dy = sn.dy;
+        drawGuides(sn.gx, sn.gy);
+      } else drawGuides([], []);
+      actions.setFrame({ ...d.f0, x: d.f0.x + dx, y: d.f0.y + dy }, d.key);
+      return;
+    }
     // move
     setCursor('move');
     const p = localToDoc(local);
@@ -600,6 +836,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
 
   function onDblClick(e: MouseEvent) {
+    if (getUI().editingFrame) return;
     const hit = itemAtDoc(clientToDoc(e.clientX, e.clientY));
     if (!hit) return;
     if (hit.kind === 'photo') { actions.select([hit.id]); actions.setCropItem(hit.id); }
@@ -635,9 +872,12 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
   };
   function setShift(v: boolean) { if (v !== shiftDown) { shiftDown = v; tr.rotationSnaps(v ? [] : ROT_SNAPS); } }
+  const isMod = (k: string) => k === 'Control' || k === 'Meta' || k === 'Shift' || k === 'Alt';
   function onKeyDown(e: KeyboardEvent) {
     if (e.key === 'Alt') { altDown = true; if (drop) schedule(); }
     if (e.key === 'Shift') setShift(true);
+    if (e.key === 'Control' || e.key === 'Meta') ctrlDown = true;
+    if (isMod(e.key) && !e.repeat) refreshTransform();
     if (e.code === 'Space' && !isTyping() && !spaceDown) {
       spaceDown = true;
       if (!drag) setCursor('grab');
@@ -647,11 +887,17 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   function onKeyUp(e: KeyboardEvent) {
     if (e.key === 'Alt') { altDown = false; if (drop) schedule(); }
     if (e.key === 'Shift') setShift(false);
+    if (e.key === 'Control' || e.key === 'Meta') ctrlDown = e.ctrlKey || e.metaKey;
+    if (isMod(e.key)) refreshTransform();
     if (e.code === 'Space' && spaceDown) { spaceDown = false; if (!drag) setCursor(''); }
   }
   // Konva reads rotationSnaps on every anchor move; keep them in sync with the live Shift state of the pointer.
-  const onWinPointer = (e: PointerEvent) => { setShift(e.shiftKey); altDown = e.altKey; };
-  const onBlur = () => { spaceDown = false; altDown = false; setShift(false); };
+  // Also the live Ctrl/Cmd/Alt state: pointermove precedes the mousemove Konva's transformer listens to.
+  const onWinPointer = (e: PointerEvent) => {
+    setShift(e.shiftKey); altDown = e.altKey; ctrlDown = e.ctrlKey || e.metaKey;
+    lastMouse = { x: e.clientX, y: e.clientY };
+  };
+  const onBlur = () => { spaceDown = false; altDown = false; ctrlDown = false; setShift(false); };
   const onPointerUp = (e: PointerEvent) => endDrag(e, false);
   const onPointerCancel = (e: PointerEvent) => endDrag(e, true);
   const onAux = (e: MouseEvent) => { if (e.button === 1) e.preventDefault(); };
@@ -680,6 +926,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (w !== stage.width() || h !== stage.height()) {
       if (view.userZoomed) { view.x += (w - stage.width()) / 2; view.y += (h - stage.height()) / 2; }
       stage.size({ width: w, height: h });
+      if (!view.userZoomed) fitKey = ''; // keep fit until the user zooms
     }
     render();
   });
@@ -693,6 +940,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     fitView,
     zoomBy,
     zoomTo100,
+    viewCenter,
     clientToDoc,
     hitTest,
     setDropHighlight(clientX: number | null, clientY?: number) {

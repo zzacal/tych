@@ -13,12 +13,14 @@ export interface ToolbarHandlers {
   open(): void; save(): void; exportImage(): void;
   undo(): void; redo(): void;
   arrange(): void; setTemplate(t: Template): void;
+  toggleFrame(): void;
   fitView(): void; zoom100(): void; zoomOut(): void; zoomIn(): void;
 }
 
 export interface ToolbarState {
   canUndo: boolean; canRedo: boolean; hasItems: boolean; hasPhotos: boolean; exporting: boolean;
   template: Template; arrangeLabel: string;
+  hasFrame: boolean; editingFrame: boolean; canExport: boolean;
 }
 
 const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
@@ -49,6 +51,8 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
     btn('Rectangle', 'Add a rectangle', h.addRect),
     btn('Ellipse', 'Add an ellipse', h.addEllipse),
   );
+  const frame = btn('Frame', 'Edit the export frame (adds one around the content if there is none). Esc when done.', h.toggleFrame);
+  group(frame);
   sep();
   const exp = btn('Export', `Export image (${mod}E)`, h.exportImage);
   group(
@@ -83,7 +87,11 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
     update(s: ToolbarState) {
       undo.disabled = !s.canUndo;
       redo.disabled = !s.canRedo;
-      exp.disabled = !s.hasItems || s.exporting;
+      exp.disabled = !s.canExport || s.exporting;
+      frame.classList.toggle('on', s.editingFrame);
+      frame.setAttribute('aria-pressed', String(s.editingFrame));
+      frame.title = s.editingFrame ? 'Stop editing the frame (Esc)'
+        : s.hasFrame ? 'Edit the export frame: drag to move, handles to resize' : 'Add an export frame around the content and edit it';
       exp.textContent = s.exporting ? 'Exporting…' : 'Export';
       arrange.disabled = !s.hasPhotos;
       arrange.title = `${s.arrangeLabel} (${mod}G)`;

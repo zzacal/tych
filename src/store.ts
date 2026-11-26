@@ -1,9 +1,10 @@
-// Application state, actions and undo/redo (v2: freeform items). Module-level singleton, no DOM.
-import { arrangeFrames, defaultPhotoFrame, fitCanvasToContent } from './arrange';
+// Application state, actions and undo/redo (v3: infinite workspace, optional frame). Module-level singleton, no DOM.
+import { arrangeFrames, defaultPhotoFrame } from './arrange';
 import {
-  DOC_WIDTH, defaultAdjust, defaultCrop, defaultProject, defaultShape, defaultStyle, defaultText, normalizeProject, rotatedBounds,
+  ARRANGE_WIDTH, contentBounds, defaultAdjust, defaultCrop, defaultProject, defaultShape, defaultStyle, defaultText, normalizeProject,
+  rotatedBounds,
 } from './model';
-import type { AlignOp, Asset, FrameRect, Item, ItemPatch, Project, Template, ZOp } from './model';
+import type { AlignOp, Asset, CanvasFrame, FrameRect, Item, ItemPatch, Project, Template, ZOp } from './model';
 
 export interface UIState {
   selection: string[];          // item ids, in selection order
@@ -12,6 +13,7 @@ export interface UIState {
   projectPath: string | null;
   dirty: boolean;
   message: string | null;       // last action feedback
+  editingFrame: boolean;        // canvas frame is being edited (UI-only)
 }
 
 /** true = key derived from (action, ids, patched key paths); string = explicit key. */
@@ -25,7 +27,7 @@ const STEP = 60;
 const TEMPLATES: Template[] = ['auto-rows', 'grid-auto', '1x2', '2x1', '1x3', '3x1', '2x2', '2x3', '3x2', '3x3', 'big-left', 'big-top'];
 
 const freshUI = (path: string | null = null): UIState =>
-  ({ selection: [], cropItem: null, editingText: null, projectPath: path, dirty: false, message: null });
+  ({ selection: [], cropItem: null, editingText: null, projectPath: path, dirty: false, message: null, editingFrame: false });
 
 let project: Project = defaultProject();
 let ui: UIState = freshUI();
@@ -139,7 +141,22 @@ function idNum(id: unknown, prefix: string): number {
 const newItemId = () => `i${nextItemId++}`;
 const newAssetId = () => `a${nextAssetId++}`;
 
-const canvasRect = (p: Project) => ({ width: DOC_WIDTH, height: p.canvas.height });
+/** Rect used when there is neither a frame nor content (first view / setFrameAspect on an empty collage). */
+const EMPTY_RECT: CanvasFrame = { x: 0, y: 0, w: ARRANGE_WIDTH, h: 2250 };
+/** Fallback centre for new items when the shell passes no `at`: frame centre, else the centre of EMPTY_RECT. */
+const defaultCenter = (p: Project) => {
+  const r = p.canvas.frame ?? EMPTY_RECT;
+  return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+};
+/** Visible content bounds + padding (the unconstrained export region), or null without content. */
+function contentRegion(p: Project): CanvasFrame | null {
+  const b = contentBounds(p.items);
+  if (!b) return null;
+  const pad = p.canvas.padding;
+  return { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad };
+}
+const clampCanvasFrame = (f: CanvasFrame): CanvasFrame =>
+  ({ x: f.x, y: f.y, w: Math.max(MIN_SIZE, f.w), h: Math.max(MIN_SIZE, f.h) });
 const assetAspect = (p: Project, assetId: string | undefined) => {
   const a = p.assets.find((x) => x.id === assetId);
   return a && a.width > 0 && a.height > 0 ? a.width / a.height : 4 / 3;
@@ -155,7 +172,7 @@ function photoItem(assetId: string, frame: FrameRect): Item {
   };
 }
 function centredFrame(p: Project, w: number, h: number, at?: { x: number; y: number }): FrameRect {
-  const cx = at ? at.x : DOC_WIDTH / 2, cy = at ? at.y : p.canvas.height / 2;
+  const { x: cx, y: cy } = at ?? defaultCenter(p);
   return { x: cx - w / 2, y: cy - h / 2, w, h, rotation: 0 };
 }
 
@@ -174,13 +191,26 @@ function unionBounds(items: Item[]) {
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
-/** Arrange `items` (mutable, inside `p`) with the project's settings (optionally another template). Returns #not placed. */
-function arrangeInto(p: Project, items: Item[], template: Template = p.arrange.template): number {
+/**
+ * Arrange `items` (mutable, inside `p`) with the project's settings (optionally another template). Returns #not placed.
+ * With a frame: arranged into it (resizeFrame → frame height follows, x/y/w kept).
+ * Without: width ARRANGE_WIDTH at `origin` (default: top-left of the items' current content bounds, else 0,0),
+ * natural height; never creates a frame.
+ */
+function arrangeInto(p: Project, items: Item[], template: Template = p.arrange.template, origin?: { x: number; y: number }): number {
   if (!items.length) return 0;
-  const { gap, margin, fit, resizeCanvas } = p.arrange;
-  const res = arrangeFrames(items.map((it) => assetAspect(p, it.assetId)), canvasRect(p), { template, gap, margin, fit, resizeCanvas });
+  const { gap, margin, fit, resizeFrame } = p.arrange;
+  const aspects = items.map((it) => assetAspect(p, it.assetId));
+  const f = p.canvas.frame;
+  if (f) {
+    const res = arrangeFrames(aspects, { x: f.x, y: f.y, width: f.w, height: f.h }, { template, gap, margin, fit, resizeFrame });
+    for (let i = 0; i < res.placed; i++) items[i].frame = res.frames[i];
+    if (resizeFrame) p.canvas.frame = clampCanvasFrame({ ...f, h: res.height });
+    return items.length - res.placed;
+  }
+  const o = origin ?? contentBounds(items) ?? { x: 0, y: 0 };
+  const res = arrangeFrames(aspects, { x: o.x, y: o.y, width: ARRANGE_WIDTH, height: EMPTY_RECT.h }, { template, gap, margin, fit, resizeFrame: true });
   for (let i = 0; i < res.placed; i++) items[i].frame = res.frames[i];
-  if (resizeCanvas) p.canvas.height = res.height;
   return items.length - res.placed;
 }
 
@@ -210,7 +240,7 @@ export const actions = {
   /**
    * Adds assets to the tray (deduped by path) and one item per new photo. A path already in the tray reuses
    * its asset and only gets an item if no item shows it yet. First photos of a collage are auto-arranged
-   * (auto rows); later ones cascade (or are centred at `at`). New items are selected.
+   * (auto rows) into the frame, or at (0,0) without one; later ones cascade centred on `at`. New items are selected.
    */
   addAssets(assets: Omit<Asset, 'id'>[], at?: { x: number; y: number }): string[] {
     const byPath = new Map(project.assets.map((a) => [a.path, a.id]));
@@ -233,12 +263,9 @@ export const actions = {
     commit((p) => {
       const hadPhotos = p.items.some((it) => it.kind === 'photo');
       p.assets.push(...fresh);
-      const created = itemAssets.map((aid, i) => {
-        let frame = defaultPhotoFrame(assetAspect(p, aid), canvasRect(p), i);
-        if (at) frame = { ...frame, x: at.x - frame.w / 2 + STEP * i, y: at.y - frame.h / 2 + STEP * i };
-        return photoItem(aid, frame);
-      });
-      if (!hadPhotos) arrangeInto(p, created, 'auto-rows');
+      const center = at ?? defaultCenter(p);
+      const created = itemAssets.map((aid, i) => photoItem(aid, defaultPhotoFrame(assetAspect(p, aid), center, i)));
+      if (!hadPhotos) arrangeInto(p, created, 'auto-rows', { x: 0, y: 0 });
       p.items.push(...created);
       newIds.push(...created.map((it) => it.id));
     }, undefined, selectOnly(newIds));
@@ -249,8 +276,7 @@ export const actions = {
     if (!getAsset(assetId)) return '';
     const ids: string[] = [];
     commit((p) => {
-      const f = defaultPhotoFrame(assetAspect(p, assetId), canvasRect(p), 0);
-      const it = photoItem(assetId, { ...f, x: x - f.w / 2, y: y - f.h / 2 });
+      const it = photoItem(assetId, defaultPhotoFrame(assetAspect(p, assetId), { x, y }, 0));
       ids.push(it.id);
       p.items.push(it);
     }, undefined, selectOnly(ids));
@@ -387,7 +413,8 @@ export const actions = {
   align(ids: string[], op: AlignOp): void {
     const targets = inZOrder(project, ids, isFree);
     if (!targets.length) return;
-    const ref = targets.length === 1 ? { x: 0, y: 0, w: DOC_WIDTH, h: project.canvas.height } : unionBounds(targets);
+    if (targets.length === 1 && !project.canvas.frame) return;   // single item aligns to the frame only
+    const ref = targets.length === 1 ? project.canvas.frame! : unionBounds(targets);
     const moves = new Map<string, { dx: number; dy: number }>();
     for (const it of targets) {
       const b = rotatedBounds(it.frame);
@@ -432,12 +459,14 @@ export const actions = {
     });
   },
 
-  fillCanvas(id: string): void {
-    if (!getItem(id)) return;
+  /** Item frame = canvas frame (rotation 0), sent to back. No-op without a frame. */
+  fillFrame(id: string): void {
+    const f = project.canvas.frame;
+    if (!getItem(id) || !f) return;
     commit((p) => {
       const i = p.items.findIndex((x) => x.id === id);
       const [it] = p.items.splice(i, 1);
-      it.frame = { x: 0, y: 0, w: DOC_WIDTH, h: p.canvas.height, rotation: 0 };
+      it.frame = { x: f.x, y: f.y, w: f.w, h: f.h, rotation: 0 };
       p.items.unshift(it);
     });
   },
@@ -454,33 +483,36 @@ export const actions = {
     }));
   },
 
-  /** Uniformly scales/translates all items so the visible content plus margin spans the canvas width; height follows. */
-  fitCanvasToContent(): void {
-    const sized = (it: Item) => it.frame.w > 0 && it.frame.h > 0;
-    const visible = project.items.filter((it) => !it.hidden && sized(it));
-    if (!visible.length) return;
-    const m = project.arrange.margin;
-    const ref = fitCanvasToContent(visible.map((it) => it.frame), m, DOC_WIDTH);
-    const s = ref.frames[0].w / visible[0].frame.w;
-    const b = unionBounds(visible);
-    commit((p) => {
-      for (const it of p.items) {
-        if (!sized(it)) continue;
-        const f = it.frame;
-        const cx = m + (f.x + f.w / 2 - b.x) * s, cy = m + (f.y + f.h / 2 - b.y) * s;
-        const w = f.w * s, h = f.h * s;
-        it.frame = { x: cx - w / 2, y: cy - h / 2, w, h, rotation: f.rotation };
-        if (it.text) it.text = { ...it.text, fontSize: it.text.fontSize * s };
-      }
-      p.canvas.height = ref.height;
-    });
-  },
-
   setCanvas(patch: Partial<Project['canvas']>, coalesce?: Coalesce): void {
     commit((p) => {
       p.canvas = { ...p.canvas, ...patch };
-      p.canvas.height = Math.max(MIN_SIZE, p.canvas.height);
+      if (p.canvas.frame) p.canvas.frame = clampCanvasFrame(p.canvas.frame);
     }, coalesceKey('setCanvas', [], Object.keys(patch), coalesce));
+  },
+
+  /** Set (or remove with null) the optional export frame. Clamps w,h >= 20. Undoable. */
+  setFrame(frame: CanvasFrame | null, coalesce?: Coalesce): void {
+    const next = frame ? clampCanvasFrame(frame) : null;
+    const cur = project.canvas.frame;
+    if (next === cur || (next && cur && next.x === cur.x && next.y === cur.y && next.w === cur.w && next.h === cur.h)) return;
+    commit((p) => { p.canvas.frame = next; }, coalesceKey('setFrame', [], ['frame'], coalesce));
+  },
+
+  /** Frame = visible content bounds + padding. No-op without content. */
+  frameToContent(): void {
+    const r = contentRegion(project);
+    if (!r) return;
+    actions.setFrame(r);
+  },
+
+  /** Frame w/h = ratio keeping the centre and the area (starting from content+padding, or 3000×2250 at 0,0). */
+  setFrameAspect(ratio: number): void {
+    if (!(Number.isFinite(ratio) && ratio > 0)) return;
+    const start = project.canvas.frame ?? contentRegion(project) ?? EMPTY_RECT;
+    const area = start.w * start.h;
+    const w = Math.sqrt(area * ratio), h = Math.sqrt(area / ratio);
+    const cx = start.x + start.w / 2, cy = start.y + start.h / 2;
+    actions.setFrame({ x: cx - w / 2, y: cy - h / 2, w, h });
   },
 
   setArrange(patch: Partial<Project['arrange']>): void {
@@ -527,6 +559,13 @@ export const actions = {
     emit();
   },
 
+  /** Enter/leave frame editing (UI-only). Entering clears selection, crop and text edit. */
+  setEditingFrame(on: boolean): void {
+    if (on === ui.editingFrame && (!on || (!ui.selection.length && !ui.cropItem && !ui.editingText))) return;
+    ui = on ? { ...ui, editingFrame: true, selection: [], cropItem: null, editingText: null } : { ...ui, editingFrame: false };
+    emit();
+  },
+
   clearMessage(): void {
     if (ui.message === null) return;
     ui = { ...ui, message: null };
@@ -551,9 +590,13 @@ export const actions = {
       gap: Number.isFinite(a.gap) ? a.gap : d.arrange.gap,
       margin: Number.isFinite(a.margin) ? a.margin : d.arrange.margin,
       fit: a.fit === 'pad' ? 'pad' : 'fill',
-      resizeCanvas: typeof a.resizeCanvas === 'boolean' ? a.resizeCanvas : d.arrange.resizeCanvas,
+      resizeFrame: typeof a.resizeFrame === 'boolean' ? a.resizeFrame : d.arrange.resizeFrame,
     };
-    if (!(p.canvas.height > 0)) p.canvas.height = d.canvas.height;
+    const f = p.canvas.frame;
+    p.canvas.frame = f && typeof f === 'object' && [f.x, f.y, f.w, f.h].every(Number.isFinite) && f.w > 0 && f.h > 0
+      ? { x: f.x, y: f.y, w: f.w, h: f.h } : null;
+    if (!(Number.isFinite(p.canvas.padding) && p.canvas.padding >= 0)) p.canvas.padding = d.canvas.padding;
+    if (p.canvas.background !== null && typeof p.canvas.background !== 'string') p.canvas.background = d.canvas.background;
     const unframed = p.items.filter((it) => it.kind === 'photo' && !(it.frame.w > 0 && it.frame.h > 0));
     arrangeInto(p, unframed, 'auto-rows');
     for (const it of p.items) {

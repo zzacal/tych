@@ -1,13 +1,12 @@
 // Pure arrangement engine (no DOM, no store). One-shot "Arrange" actions rewrite item frames.
 // Auto rows = justified rows with the optimal in-order partition; grids = fixed cell templates.
-import { rotatedBounds } from './model';
 import type { FitMode, FrameRect, Template } from './model';
 
-export interface ArrangeOpts { template: Template; gap: number; margin: number; fit: FitMode; resizeCanvas: boolean }
+export interface ArrangeOpts { template: Template; gap: number; margin: number; fit: FitMode; resizeFrame: boolean }
 export interface ArrangeResult { frames: FrameRect[]; height: number; placed: number }
 
 const FALLBACK_ASPECT = 4 / 3;
-/** Target overall aspect (width / height) for auto rows when the canvas is resized to fit. */
+/** Target overall aspect (width / height) for auto rows when the frame/region is resized to fit. */
 const PLEASANT_ASPECT = 4 / 3;
 
 const cleanAspect = (a: number) => (Number.isFinite(a) && a > 0 ? a : FALLBACK_ASPECT);
@@ -101,7 +100,7 @@ function autoRows(as: number[], width: number, height: number, o: ArrangeOpts): 
     rows.map((r) => ({ idx: r, h: (iw - gap * (r.length - 1)) / r.reduce((s, i) => s + as[i], 0) }));
   const rowsHeight = (rows: Row[]) => rows.reduce((s, r) => s + r.h, 0) + gap * (rows.length - 1) + 2 * margin;
 
-  const goal = o.resizeCanvas ? width / PLEASANT_ASPECT : height;
+  const goal = o.resizeFrame ? width / PLEASANT_ASPECT : height;
   let best: { rows: Row[]; d: number } | null = null;
   const parts = partitionRows(as);
   for (let k = 1; k <= n; k++) {
@@ -112,7 +111,7 @@ function autoRows(as: number[], width: number, height: number, o: ArrangeOpts): 
   const rows = best!.rows;
   const ch = rowsHeight(rows);
   let H = ch, s = 1, ox = 0, oy = 0, vy = 1;
-  if (!o.resizeCanvas) {
+  if (!o.resizeFrame) {
     H = height;
     if (o.fit === 'fill') {
       const fixedPart = 2 * margin + gap * (rows.length - 1);
@@ -170,7 +169,7 @@ function gridLayout(as: number[], width: number, height: number, o: ArrangeOpts)
   if (template === 'big-left') {
     // left 2/3 full height, two stacked cells on the right
     const lw = ((iw - g) * 2) / 3, rw = iw - g - lw;
-    if (o.resizeCanvas) H = 2 * (rw / avgA) + g + 2 * m;
+    if (o.resizeFrame) H = 2 * (rw / avgA) + g + 2 * m;
     const ih = H - 2 * m, rh = (ih - g) / 2;
     rects = [
       { x: m, y: m, w: lw, h: ih },
@@ -180,7 +179,7 @@ function gridLayout(as: number[], width: number, height: number, o: ArrangeOpts)
   } else if (template === 'big-top') {
     // top 2/3 full width, two side-by-side cells below
     const bw = (iw - g) / 2;
-    if (o.resizeCanvas) H = 3 * (bw / avgA) + g + 2 * m;
+    if (o.resizeFrame) H = 3 * (bw / avgA) + g + 2 * m;
     const ih = H - 2 * m, th = ((ih - g) * 2) / 3, bh = ih - g - th;
     rects = [
       { x: m, y: m, w: iw, h: th },
@@ -190,7 +189,7 @@ function gridLayout(as: number[], width: number, height: number, o: ArrangeOpts)
   } else {
     const [r, c] = gridDims(template, n);
     const cw = (iw - g * (c - 1)) / c;
-    if (o.resizeCanvas) H = r * (cw / avgA) + g * (r - 1) + 2 * m;
+    if (o.resizeFrame) H = r * (cw / avgA) + g * (r - 1) + 2 * m;
     const chh = (H - 2 * m - g * (r - 1)) / r;
     for (let i = 0; i < r; i++)
       for (let j = 0; j < c; j++) rects.push({ x: m + j * (cw + g), y: m + i * (chh + g), w: cw, h: chh });
@@ -199,51 +198,33 @@ function gridLayout(as: number[], width: number, height: number, o: ArrangeOpts)
   return { frames, height: H, placed };
 }
 
+/** Arrange target: top-left corner + width (+ height used when resizeFrame is false), document units. */
+export interface ArrangeRegion { x: number; y: number; width: number; height: number }
+
 /**
- * Compute frames for `aspects.length` photos (in order). `frames[i]` belongs to photo i for i < placed.
- * `height` = canvas height to use (natural height with resizeCanvas, else canvas.height).
+ * Compute frames for `aspects.length` photos (in order) inside `region`. `frames[i]` belongs to photo i for i < placed.
+ * Frames are absolute (offset by region.x/y). `height` = region height to use (natural height with resizeFrame,
+ * else region.height).
  */
-export function arrangeFrames(
-  aspects: number[],
-  canvas: { width: number; height: number },
-  opts: ArrangeOpts,
-): ArrangeResult {
+export function arrangeFrames(aspects: number[], region: ArrangeRegion, opts: ArrangeOpts): ArrangeResult {
   const as = aspects.map(cleanAspect);
+  let res: ArrangeResult;
   if (opts.template === 'auto-rows') {
-    if (!as.length) return { frames: [], height: opts.resizeCanvas ? canvas.width / PLEASANT_ASPECT : canvas.height, placed: 0 };
-    return autoRows(as, canvas.width, canvas.height, opts);
-  }
-  return gridLayout(as, canvas.width, canvas.height, opts);
+    if (!as.length) return { frames: [], height: opts.resizeFrame ? region.width / PLEASANT_ASPECT : region.height, placed: 0 };
+    res = autoRows(as, region.width, region.height, opts);
+  } else res = gridLayout(as, region.width, region.height, opts);
+  if (region.x || region.y) res.frames = res.frames.map((f) => ({ ...f, x: f.x + region.x, y: f.y + region.y }));
+  return res;
 }
 
-/**
- * Uniform scale + translate so the union of rotatedBounds plus `margin` spans exactly `width`; height follows.
- * Rotation is preserved. Empty input → no frames, height = width * 3/4.
- */
-export function fitCanvasToContent(frames: FrameRect[], margin: number, width: number): { frames: FrameRect[]; height: number } {
-  if (!frames.length) return { frames: [], height: width / PLEASANT_ASPECT };
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const f of frames) {
-    const b = rotatedBounds(f);
-    x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y);
-    x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
-  }
-  const bw = x1 - x0, bh = y1 - y0;
-  const s = bw > 0 ? (width - 2 * margin) / bw : 1;
-  const out = frames.map((f) => {
-    const cx = margin + (f.x + f.w / 2 - x0) * s, cy = margin + (f.y + f.h / 2 - y0) * s;
-    const w = f.w * s, h = f.h * s;
-    return { x: cx - w / 2, y: cy - h / 2, w, h, rotation: f.rotation };
-  });
-  return { frames: out, height: bh * s + 2 * margin };
-}
+/** Longest side of a newly added photo, document units. */
+export const DEFAULT_PHOTO_SIZE = 900;
 
-/** Frame for a newly added photo: width/3 (shrunk to fit the canvas), centred, cascading +60,+60 per index. */
-export function defaultPhotoFrame(aspect: number, canvas: { width: number; height: number }, index: number): FrameRect {
+/** Frame for a newly added photo: 900 wide (long side max 900), centred on `center`, cascading +60,+60 per index. */
+export function defaultPhotoFrame(aspect: number, center: { x: number; y: number }, index: number): FrameRect {
   const a = cleanAspect(aspect);
-  let w = canvas.width / 3, h = w / a;
-  const k = Math.min(1, canvas.width / w, canvas.height / h);
-  w *= k; h *= k;
+  let w = DEFAULT_PHOTO_SIZE, h = w / a;
+  if (h > DEFAULT_PHOTO_SIZE) { h = DEFAULT_PHOTO_SIZE; w = h * a; }
   const d = 60 * index;
-  return { x: (canvas.width - w) / 2 + d, y: (canvas.height - h) / 2 + d, w, h, rotation: 0 };
+  return { x: center.x - w / 2 + d, y: center.y - h / 2 + d, w, h, rotation: 0 };
 }

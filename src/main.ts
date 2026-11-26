@@ -9,7 +9,7 @@ import { createLayers } from './layers';
 import { createInspector } from './inspector';
 import { createToolbar, TEMPLATES } from './toolbar';
 import { buildExportRequest, outputSize } from './exporter';
-import { DOC_WIDTH, type Asset } from './model';
+import { contentBounds, type Asset } from './model';
 import {
   isTauri, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
   askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, setWindowTitle,
@@ -33,10 +33,50 @@ function message(text: string, opts: { error?: boolean; sticky?: boolean } = {})
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
-// ---------- preview cache (≤2048 px, one per asset) ----------
+// ---------- preview loading ----------
+// Items appear instantly as grey placeholders; previews stream in through a small priority queue with bounded
+// concurrency: tray thumbnails (256 px, tiny) first, then canvas previews (2048 px). Every canvas preview is
+// decoded off the main thread (img.decode()) before it is swapped in, so the UI never blocks on a big decode.
+const CONCURRENCY = Math.max(1, Math.min(6, navigator.hardwareConcurrency || 4));
+const PRIO_THUMB = 0, PRIO_CANVAS = 1;
+const jobQueues: (() => Promise<void>)[][] = [[], []];
+let activeJobs = 0;
+const cancelled = () => new DOMException('Preview no longer needed', 'AbortError');
+const isCancel = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';
+
+function enqueue<T>(prio: number, run: () => Promise<T>, wanted: () => boolean): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    jobQueues[prio].push(async () => {
+      if (!wanted()) { reject(cancelled()); return; }
+      try { resolve(await run()); } catch (e) { reject(e); }
+    });
+    pumpJobs();
+  });
+}
+function pumpJobs() {
+  while (activeJobs < CONCURRENCY) {
+    const job = jobQueues[PRIO_THUMB].shift() ?? jobQueues[PRIO_CANVAS].shift();
+    if (!job) return;
+    activeJobs++;
+    void job().finally(() => { activeJobs--; pumpJobs(); });
+  }
+}
+
+/** Tray thumbnail (256 px) → object URL, high priority. */
+function loadThumb(path: string): Promise<string> {
+  return enqueue(PRIO_THUMB, () => api.previewUrl(path, 256), () => getProject().assets.some(a => a.path === path && !a.missing));
+}
+
 interface Preview { img: HTMLImageElement; url?: string; path: string; ready: boolean }
 const previews = new Map<string, Preview>();
 let canvas: CanvasApi | null = null;
+
+let refreshQueued = false;
+function scheduleRefresh() {
+  if (refreshQueued) return;
+  refreshQueued = true;
+  requestAnimationFrame(() => { refreshQueued = false; canvas?.refresh(); updateChrome(); });
+}
 
 function requestImage(assetId: string) {
   if (previews.has(assetId)) return;
@@ -45,20 +85,29 @@ function requestImage(assetId: string) {
   const entry: Preview = { img: new Image(), path: asset.path, ready: false };
   previews.set(assetId, entry);
   entry.img.decoding = 'async';
-  entry.img.onload = () => { entry.ready = true; canvas?.refresh(); };
-  entry.img.onerror = () => { previews.delete(assetId); };
-  api.previewUrl(asset.path, 2048).then(url => {
-    if (previews.get(assetId) !== entry) { URL.revokeObjectURL(url); return; }
+  const live = () => previews.get(assetId) === entry;
+  enqueue(PRIO_CANVAS, async () => {
+    const url = await api.previewUrl(asset.path, 2048);
+    if (!live()) { URL.revokeObjectURL(url); return; }
     entry.url = url;
     entry.img.src = url;
-  }).catch(e => {
-    previews.delete(assetId);
-    message(`Preview failed for ${asset.name}: ${errText(e)}`, { error: true });
+    await entry.img.decode();
+    if (!live()) return;
+    entry.ready = true;
+    scheduleRefresh();
+  }, live).catch(e => {
+    if (live()) previews.delete(assetId);
+    if (!isCancel(e) && getAsset(assetId)) message(`Preview failed for ${asset.name}: ${errText(e)}`, { error: true });
   });
 }
 function getImage(assetId: string) {
   const e = previews.get(assetId);
   return e && e.ready ? e.img : undefined;
+}
+function previewStats() {
+  let ready = 0, pending = 0;
+  for (const e of previews.values()) { if (e.ready) ready++; else pending++; }
+  return { ready, pending, active: activeJobs, queued: jobQueues[0].length + jobQueues[1].length };
 }
 function prunePreviews() {
   const assets = new Map(getProject().assets.map(a => [a.id, a]));
@@ -73,10 +122,13 @@ function prunePreviews() {
 const renderCtx: RenderCtx = { getImage, getAsset: (id: string) => getAsset(id) as Asset | undefined };
 
 // ---------- import ----------
+const viewCenter = () => canvas?.viewCenter();
+
+/** Drop point in doc coords when over the canvas, else the view centre. */
 function docPointFor(at: { x: number; y: number } | null): { x: number; y: number } | undefined {
-  if (!at || !canvas) return undefined;
+  if (!at || !canvas) return viewCenter();
   const r = stageEl.getBoundingClientRect();
-  if (at.x < r.left || at.x > r.right || at.y < r.top || at.y > r.bottom) return undefined;
+  if (at.x < r.left || at.x > r.right || at.y < r.top || at.y > r.bottom) return viewCenter();
   return canvas.clientToDoc(at.x, at.y);
 }
 
@@ -87,7 +139,7 @@ async function importPaths(paths: string[], at?: { x: number; y: number }) {
     const results = await api.importImages(paths);
     const ok = results.filter(r => r.asset).map(r => r.asset!);
     const bad = results.filter(r => !r.asset);
-    if (ok.length) actions.addAssets(ok, at);
+    if (ok.length) actions.addAssets(ok, at ?? viewCenter());
     if (bad.length) message(`${plural(bad.length, 'file')} skipped: ${bad.map(b => b.error ?? b.path).join('; ')}`, { error: true });
     else message(`Added ${plural(ok.length, 'photo')}`);
   } catch (e) {
@@ -194,7 +246,7 @@ let exporting = false;
 async function exportImage() {
   if (exporting) return;
   const p = getProject();
-  if (!p.items.some(it => !it.hidden)) { message('Nothing to export — add photos, text or shapes first', { error: true }); return; }
+  if (!outputSize(p)) { message('Nothing to export — add photos, text or shapes first', { error: true }); return; }
   try {
     const outPath = await pickExportPath(p.export.format);
     if (!outPath) return;
@@ -226,13 +278,25 @@ function arrangeLabel() {
   return n >= 2 ? `Arrange ${n} selected photos: ${t}` : `Arrange all photos: ${t}`;
 }
 
+// ---------- frame ----------
+/** Toolbar "Frame": stop editing, or start editing (adding a frame around the content first if there is none). */
+function toggleFrame() {
+  if (getUI().editingFrame) { actions.setEditingFrame(false); return; }
+  if (!getProject().canvas.frame) {
+    if (contentBounds(getProject().items)) actions.frameToContent();
+    else actions.setFrameAspect(4 / 3);
+  }
+  actions.setEditingFrame(true);
+}
+
 // ---------- chrome ----------
 const toolbar = createToolbar($('toolbar'), {
   newProject: () => void newProject(),
   addPhotos: () => void addPhotos(),
-  addText: () => { actions.addText(); },
-  addRect: () => { actions.addShape('rect'); },
-  addEllipse: () => { actions.addShape('ellipse'); },
+  addText: () => { actions.addText(viewCenter()); },
+  addRect: () => { actions.addShape('rect', viewCenter()); },
+  addEllipse: () => { actions.addShape('ellipse', viewCenter()); },
+  toggleFrame,
   open: () => void openProject(),
   save: () => void save(false),
   exportImage: () => void exportImage(),
@@ -250,11 +314,15 @@ const baseName = (path: string) => (path.split(/[\\/]/).pop() || path).replace(/
 function statusLine() {
   const p = getProject(), ui = getUI();
   const o = outputSize(p);
+  const f = p.canvas.frame;
   const parts = [
     plural(p.items.length, 'item'),
-    `canvas ${DOC_WIDTH}×${Math.round(p.canvas.height)}`,
-    `output ${o.w}×${o.h} px`,
+    f ? `frame ${Math.round(f.w)}×${Math.round(f.h)}`
+      : o ? `no frame (export ${Math.round(o.region.w)}×${Math.round(o.region.h)})` : 'no frame',
   ];
+  if (o) parts.push(`output ${o.w}×${o.h} px`);
+  const ps = previewStats();
+  if (ps.pending) parts.push(`loading previews ${ps.ready}/${ps.ready + ps.pending}`);
   if (ui.selection.length) parts.push(`${ui.selection.length} selected`);
   const missing = p.assets.filter(a => a.missing).length;
   if (missing) parts.push(`${missing} missing`);
@@ -269,12 +337,13 @@ function updateChrome() {
     canUndo: canUndo(), canRedo: canRedo(), hasItems: p.items.length > 0,
     hasPhotos: p.items.some(it => it.kind === 'photo'), exporting,
     template: p.arrange.template, arrangeLabel: arrangeLabel(),
+    hasFrame: !!p.canvas.frame, editingFrame: ui.editingFrame, canExport: !!outputSize(p),
   });
   const name = ui.projectPath ? baseName(ui.projectPath) : 'Untitled';
   setWindowTitle(`${name}${ui.dirty ? ' •' : ''} — tych`);
 }
 
-createTray($('tray'), { stage: stageEl, canvas: () => canvas, relink: id => void relink(id), remove: id => void removeAsset(id) });
+createTray($('tray'), { stage: stageEl, canvas: () => canvas, relink: id => void relink(id), remove: id => void removeAsset(id), loadThumb });
 createLayers($('layers'));
 createInspector($('inspector'), { arrange: arrangeNow, replacePhoto: id => void replacePhoto(id) });
 canvas = createCanvas(stageEl, { ...renderCtx, requestImage });
@@ -351,8 +420,9 @@ window.addEventListener('keydown', e => {
   if (typing) return;
   const ui = getUI();
   if (e.key === 'Escape') {
-    if (ui.cropItem) actions.setCropItem(null);
-    else if (ui.editingText) actions.setEditingText(null);
+    if (ui.editingText) actions.setEditingText(null);
+    else if (ui.cropItem) actions.setCropItem(null);
+    else if (ui.editingFrame) actions.setEditingFrame(false);
     else if (ui.selection.length) actions.select([]);
     return;
   }
@@ -365,17 +435,25 @@ window.addEventListener('keydown', e => {
   const step = e.shiftKey ? 50 : 10;
   const arrows: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
   if (arrows[e.key] && sel.length) { e.preventDefault(); nudge(...arrows[e.key]); return; }
-  if (k === 't' && !e.shiftKey) { e.preventDefault(); actions.addText(); return; }
+  if (k === 't' && !e.shiftKey) { e.preventDefault(); actions.addText(viewCenter()); return; }
   if (e.key === '+' || e.key === '=') canvas?.zoomBy(1.25);
   else if (e.key === '-') canvas?.zoomBy(1 / 1.25);
 });
 
 // ---------- test hooks ----------
 declare global {
-  interface Window { __tych?: { store: typeof store; actions: typeof actions; addFiles(files: File[]): Promise<void> } }
+  interface Window {
+    __tych?: {
+      store: typeof store; actions: typeof actions; addFiles(files: File[]): Promise<void>;
+      previewStats: typeof previewStats; readonly canvas: CanvasApi | null; renderCtx: RenderCtx; buildExportRequest: typeof buildExportRequest;
+    };
+  }
 }
 if (!isTauri) {
-  window.__tych = { store, actions, addFiles: (files: File[]) => importPaths(registerFiles(files)) };
+  window.__tych = {
+    store, actions, addFiles: (files: File[]) => importPaths(registerFiles(files)), previewStats, renderCtx, buildExportRequest,
+    get canvas() { return canvas; },
+  };
 } else if (import.meta.env.DEV) {
   // Dev-only hook for automated testing inside the real Tauri webview (stripped from release builds).
   (window as unknown as { __tychDev: unknown }).__tychDev = { store, actions, importPaths, api, renderCtx, buildExportRequest, get canvas() { return canvas; } };

@@ -1,11 +1,11 @@
 // Right-hand inspector. Context-dependent sections:
-//   nothing selected → Canvas, Arrange, Export
+//   nothing selected → Canvas (optional frame, background, padding), Arrange, Export
 //   selection        → Position, Style, (Photo | Text | Shape when every selected item is that kind), Layout
 // Controls are built once; render() only updates values and never touches the control that has focus,
 // so typing / dragging is not interrupted by store updates. Live edits are coalesced into one undo step.
 import { actions, getItem, getProject, getUI, subscribe } from './store';
 import {
-  DOC_WIDTH, defaultCrop, rotatedBounds,
+  contentBounds, defaultCrop, exportRegion, rotatedBounds,
   type AlignOp, type ExportFormat, type FitMode, type Item, type ItemPatch, type Template, type ZOp,
 } from './model';
 import { TEMPLATES } from './toolbar';
@@ -150,43 +150,97 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   el.appendChild(header);
 
   // ===================== nothing selected =====================
-  // ----- Canvas -----
+  // ----- Canvas (optional export frame) -----
   const secCanvas = section('Canvas');
   const p0 = () => getProject();
-  const ratioOf = () => DOC_WIDTH / (p0().canvas.height || 1);
+  const fr = () => p0().canvas.frame;
+  const status = h('div', { className: 'hint status' });
+  secCanvas.appendChild(status);
+  const btnAddFrame = button('Add frame', () => {
+    if (contentBounds(p0().items)) actions.frameToContent(); else actions.setFrameAspect(4 / 3);
+    actions.setEditingFrame(true);
+  }, 'Constrain the export to a frame around the current content; then drag it or its handles');
+  const btnEditFrame = button('Edit frame', () => actions.setEditingFrame(!getUI().editingFrame), 'Move / resize the frame on the canvas (Esc when done)');
+  const btnToContent = button('Frame to content', () => actions.frameToContent(), 'Fit the frame around all visible items plus the padding');
+  const btnRemoveFrame = button('Remove frame', () => { actions.setEditingFrame(false); actions.setFrame(null); }, 'No frame: export everything (content bounds + padding)');
+  buttons(secCanvas, btnAddFrame, btnEditFrame, btnRemoveFrame);
+  buttons(secCanvas, btnToContent);
+
   const preset = h('select', {},
-    h('option', { value: 'custom', textContent: 'Free / custom' }),
+    h('option', { value: 'custom', textContent: 'Custom' }),
     ...RATIOS.map(([v, , t]) => h('option', { value: v, textContent: t })));
   preset.addEventListener('change', () => {
     const r = RATIOS.find(x => x[0] === preset.value);
-    if (r) actions.setCanvas({ height: Math.round(DOC_WIDTH / r[1]) });
+    if (r) actions.setFrameAspect(r[1]);
   });
-  syncs.push(() => {
-    const m = RATIOS.find(x => Math.abs(Math.round(DOC_WIDTH / x[1]) - p0().canvas.height) <= 1);
-    setVal(preset, m ? m[0] : 'custom');
-  });
-  row(secCanvas, 'Shape', preset);
+  const presetRow = row(secCanvas, 'Ratio', preset);
   const rw = h('input', { type: 'number', min: '0.01', step: 'any', className: 'small' });
   const rh = h('input', { type: 'number', min: '0.01', step: 'any', className: 'small' });
   const applyRatio = () => {
     const a = rw.valueAsNumber, b = rh.valueAsNumber;
-    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) actions.setCanvas({ height: Math.round(DOC_WIDTH / (a / b)) });
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) actions.setFrameAspect(a / b);
   };
   rw.addEventListener('change', applyRatio);
   rh.addEventListener('change', applyRatio);
   rw.addEventListener('keydown', e => { if (e.key === 'Enter') applyRatio(); });
   rh.addEventListener('keydown', e => { if (e.key === 'Enter') applyRatio(); });
+  row(secCanvas, 'Custom W : H', rw, h('span', { textContent: ':' }), rh);
   syncs.push(() => {
+    const f = fr();
+    const cur = f ? f.w / f.h : null;
+    const m = cur ? RATIOS.find(x => Math.abs(x[1] - cur) / x[1] < 0.003) : undefined;
+    setVal(preset, m ? m[0] : 'custom');
+    presetRow.title = f ? '' : 'Choosing a ratio adds a frame around the content';
     if (document.activeElement === rw || document.activeElement === rh) return;
     const a = rw.valueAsNumber, b = rh.valueAsNumber;
-    const cur = Number.isFinite(a) && Number.isFinite(b) && b > 0 ? Math.round(DOC_WIDTH / (a / b)) : NaN;
-    if (cur !== p0().canvas.height) { rw.value = fmt(ratioOf(), 3); rh.value = '1'; }
+    const shown = Number.isFinite(a) && Number.isFinite(b) && b > 0 ? a / b : NaN;
+    if (cur == null) { if (rw.value || rh.value) { rw.value = ''; rh.value = ''; } }
+    else if (!(Math.abs(shown - cur) / cur < 0.003)) { rw.value = fmt(cur, 3); rh.value = '1'; }
   });
-  row(secCanvas, 'Ratio W : H', rw, h('span', { textContent: ':' }), rh);
-  row(secCanvas, 'Size px', h('span', { className: 'fixed', textContent: `${DOC_WIDTH} ×` }),
-    num({ min: 100, max: DOC_WIDTH * 10, step: 10, digits: 0 }, () => p0().canvas.height, v => actions.setCanvas({ height: Math.round(v) }, true)));
-  row(secCanvas, 'Background', color(() => p0().canvas.background, v => actions.setCanvas({ background: v }, true)));
-  buttons(secCanvas, button('Fit canvas to content', () => actions.fitCanvasToContent(), 'Scale and move everything so it fills the canvas width with the margin; height follows'));
+  const setFrameKey = (key: 'x' | 'y' | 'w' | 'h', v: number) => {
+    const f = fr();
+    if (f) actions.setFrame({ ...f, [key]: v }, 'inspector:frame:' + key);
+  };
+  const fX = num({ step: 1, digits: 0 }, () => fr()?.x ?? null, v => setFrameKey('x', Math.round(v)));
+  const fY = num({ step: 1, digits: 0 }, () => fr()?.y ?? null, v => setFrameKey('y', Math.round(v)));
+  const fW = num({ min: 20, step: 1, digits: 0 }, () => fr()?.w ?? null, v => setFrameKey('w', Math.round(v)));
+  const fH = num({ min: 20, step: 1, digits: 0 }, () => fr()?.h ?? null, v => setFrameKey('h', Math.round(v)));
+  const frameBox = h('div', { className: 'indent' });
+  secCanvas.appendChild(frameBox);
+  row(frameBox, 'X px', fX); row(frameBox, 'Y px', fY);
+  row(frameBox, 'W px', fW); row(frameBox, 'H px', fH);
+
+  let lastBg = '#ffffff';
+  const bgColor = color(() => p0().canvas.background ?? lastBg, v => { lastBg = v; actions.setCanvas({ background: v }, true); });
+  const bgTransparent = check('Transparent', () => p0().canvas.background === null,
+    v => actions.setCanvas({ background: v ? null : lastBg }));
+  // A div (not a <label>) so clicking the row text doesn't toggle the nested checkbox.
+  secCanvas.appendChild(h('div', { className: 'row' }, h('span', { className: 'lbl', textContent: 'Background' }),
+    h('span', { className: 'ctl' }, bgTransparent, bgColor)));
+  const padNum = num({ min: 0, max: 5000, digits: 0 }, () => p0().canvas.padding, v => actions.setCanvas({ padding: Math.round(v) }, true));
+  const padRow = row(secCanvas, 'Padding px', padNum);
+  syncs.push(() => {
+    const p = p0(), f = p.canvas.frame;
+    if (p.canvas.background) lastBg = p.canvas.background;
+    if (f) status.textContent = `Frame: ${Math.round(f.w)}×${Math.round(f.h)}`;
+    else {
+      const r = exportRegion(p);
+      status.textContent = r ? `Frame: none — exporting everything (${Math.round(r.w)}×${Math.round(r.h)})` : 'Frame: none — nothing to export yet';
+    }
+    const hasContent = !!contentBounds(p.items);
+    const editing = getUI().editingFrame;
+    btnAddFrame.hidden = !!f;
+    btnEditFrame.hidden = !f;
+    btnEditFrame.textContent = editing ? 'Done editing' : 'Edit frame';
+    btnEditFrame.classList.toggle('on', editing);
+    btnToContent.disabled = !hasContent;
+    btnRemoveFrame.disabled = !f;
+    frameBox.hidden = !f;
+    bgColor.disabled = p.canvas.background === null;
+    padNum.disabled = !!f;
+    padRow.classList.toggle('disabled', !!f);
+    padRow.title = f ? 'Padding applies only without a frame' : 'Space around the content in the export';
+  });
 
   // ----- Arrange -----
   const secArrange = section('Arrange');
@@ -195,8 +249,14 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   row(secArrange, 'Margin px', num({ min: 0, max: 1000, digits: 0 }, () => p0().arrange.margin, v => actions.setArrange({ margin: Math.round(v) })));
   const fitSel = choice([['fill', 'Fill (crop photos)'], ['pad', 'Pad (keep shape)']], () => p0().arrange.fit, v => actions.setArrange({ fit: v as FitMode }));
   const fitRow = row(secArrange, 'Fit', fitSel);
-  secArrange.appendChild(check('Resize canvas to fit', () => p0().arrange.resizeCanvas, v => actions.setArrange({ resizeCanvas: v })));
-  syncs.push(() => { fitSel.disabled = p0().arrange.resizeCanvas; fitRow.classList.toggle('disabled', fitSel.disabled); });
+  const resizeChk = check('Resize frame to fit', () => p0().arrange.resizeFrame, v => actions.setArrange({ resizeFrame: v }));
+  secArrange.appendChild(resizeChk);
+  syncs.push(() => {
+    const hasFrame = !!fr();
+    resizeChk.hidden = fitRow.hidden = !hasFrame;
+    fitSel.disabled = p0().arrange.resizeFrame;
+    fitRow.classList.toggle('disabled', fitSel.disabled);
+  });
   buttons(secArrange, button('Arrange', () => handlers.arrange(), 'Arrange all visible, unlocked photos (or the selected photos)'));
 
   // ----- Export -----
@@ -228,7 +288,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const p = p0();
     qRow.hidden = p.export.format !== 'jpeg';
     const o = outputSize(p);
-    outInfo.textContent = `${o.w} × ${o.h} px = ${(o.w / 300).toFixed(1)} × ${(o.h / 300).toFixed(1)} in @300dpi`;
+    outInfo.textContent = o ? `${o.w} × ${o.h} px = ${(o.w / 300).toFixed(1)} × ${(o.h / 300).toFixed(1)} in @300dpi` : 'Nothing to export yet';
   });
 
   // ===================== selection =====================
@@ -330,7 +390,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     () => ({ adjust: { brightness: 0, contrast: 0, saturation: 0, grayscale: false } }), isPhoto));
   buttons(secPhoto, btnResetAdj);
   const btnReplace = button('Replace…', () => { const it = first(); if (it) handlers.replacePhoto(it.id); }, 'Pick another file for this frame (keeps size and style)');
-  const btnBg = button('Make background', () => { const it = first(); if (it) actions.fillCanvas(it.id); }, 'Fill the whole canvas and send to back');
+  const btnBg = button('Fill frame', () => { const it = first(); if (it) actions.fillFrame(it.id); }, 'Make this photo cover the whole frame and send it to the back');
   buttons(secPhoto, btnReplace, btnBg);
   syncs.push(() => {
     const single = selected().length === 1;
@@ -339,7 +399,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     photoName.textContent = single && a ? `${a.name}${a.missing ? ' (file not found)' : ''} · ${a.width}×${a.height}` : '';
     photoName.classList.toggle('missing', !!a?.missing);
     photoName.title = a?.path ?? '';
-    btnCrop.disabled = btnReplace.disabled = btnBg.disabled = !single;
+    btnCrop.disabled = btnReplace.disabled = !single;
+    btnBg.disabled = !single || !getProject().canvas.frame;
+    btnBg.title = getProject().canvas.frame ? 'Make this photo cover the whole frame and send it to the back' : 'Add a frame first (Canvas section)';
     btnCrop.textContent = it && getUI().cropItem === it.id ? 'Done cropping' : 'Adjust crop';
   });
 
@@ -381,7 +443,8 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const ids = () => getUI().selection.slice();
   const alignHint = h('div', { className: 'hint' });
   secLayout.appendChild(alignHint);
-  const al = (op: AlignOp, t: string, title: string) => button(t, () => actions.align(ids(), op), title);
+  const alignBtns: HTMLButtonElement[] = [];
+  const al = (op: AlignOp, t: string, title: string) => { const b = button(t, () => actions.align(ids(), op), title); alignBtns.push(b); return b; };
   const grid = (...bs: HTMLButtonElement[]) => { const d = h('div', { className: 'grid3' }, ...bs); secLayout.appendChild(d); return d; };
   grid(al('left', 'Left', 'Align left edges'), al('hcenter', 'Centre', 'Align horizontal centres'), al('right', 'Right', 'Align right edges'));
   grid(al('top', 'Top', 'Align top edges'), al('vcenter', 'Middle', 'Align vertical centres'), al('bottom', 'Bottom', 'Align bottom edges'));
@@ -401,7 +464,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   syncs.push(() => {
     const n = selected().filter(i => !i.locked && !i.hidden).length;
     distH.disabled = distV.disabled = n < 3;
-    alignHint.textContent = getUI().selection.length > 1 ? 'Aligns to the selection bounds.' : 'Aligns to the canvas.';
+    const single = getUI().selection.length <= 1, hasFrame = !!getProject().canvas.frame;
+    alignHint.textContent = !single ? 'Aligns to the selection bounds.' : hasFrame ? 'Aligns to the frame.' : 'One item aligns to the frame — add a frame first.';
+    for (const b of alignBtns) b.disabled = single && !hasFrame;
   });
 
   // ===================== render =====================

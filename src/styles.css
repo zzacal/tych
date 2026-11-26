@@ -30,6 +30,7 @@ button { white-space: nowrap; }
 #toolbar .group { display: flex; gap: 3px; align-items: center; flex: none; }
 #toolbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 3px; flex: none; }
 #toolbar select { max-width: 130px; }
+#toolbar button.on { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--sel); }
 
 /* main area */
 #main { display: grid; grid-template-columns: 220px minmax(0, 1fr) 260px; min-height: 0; }
@@ -109,7 +110,8 @@ legend { font-weight: 600; padding: 0 4px; }
 #inspector .check { display: flex; align-items: center; gap: 4px; margin: 4px 0; }
 #inspector .checks { display: flex; gap: 12px; flex-wrap: wrap; }
 #inspector .indent { padding-left: 10px; border-left: 2px solid var(--line); margin: 2px 0 4px; }
-#inspector .buttons { display: flex; gap: 6px; margin-top: 6px; }
+#inspector .buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+#inspector .buttons + .buttons { margin-top: 4px; }
 #inspector .buttons button { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #inspector .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-top: 4px; }
 #inspector .grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; }
@@ -117,6 +119,7 @@ legend { font-weight: 600; padding: 0 4px; }
 #inspector textarea { width: 100%; resize: vertical; min-height: 54px; user-select: text; }
 #inspector .textrow { margin: 4px 0; }
 .hint { font-size: 11px; opacity: .7; }
+#inspector .status { margin: 2px 0 6px; overflow-wrap: anywhere; }
 .hint.file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 2px 0 4px; }
 .hint.missing { color: var(--missing); opacity: 1; }
 
