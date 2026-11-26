@@ -1,12 +1,13 @@
 //! Full-resolution collage rendering (v2 layer model). `render` is pure (no Tauri) and unit-testable.
 //!
-//! Layers are composited bottom→top over the opaque background:
+//! Layers are composited bottom→top over the background (a colour, or fully transparent for "transparent"/""/"none"):
 //! - `photo`: rendered from the original file (EXIF orientation, flip, crop, adjust, rounded corners, inner border,
 //!   opacity, shadow, rotation about the frame centre).
 //! - `raster`: a PNG pre-rendered by the frontend (text/shapes), alpha-composited axis-aligned.
 //!
 //! Output formats: PNG, JPEG (quality honoured), WebP. WebP is encoded LOSSLESS (the `image` crate only ships a
-//! lossless WebP encoder), so `quality` is ignored for WebP.
+//! lossless WebP encoder), so `quality` is ignored for WebP. PNG/WebP keep alpha when the result has any transparency;
+//! JPEG flattens it onto white.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -259,6 +260,15 @@ pub fn parse_color(s: &str) -> Result<[u8; 3], String> {
         3 => Ok([v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17]),
         _ => Err(bad()),
     }
+}
+
+/// Export background: `None` = transparent ("transparent", "none" or empty), else an opaque colour.
+pub fn parse_background(s: &str) -> Result<Option<[u8; 3]>, String> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("transparent") || t.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    parse_color(t).map(Some)
 }
 
 /// Signed distance from (px,py) to a rounded rect [0,w]×[0,h] with corner radius r (negative inside).
@@ -583,7 +593,7 @@ impl Placement {
     }
 }
 
-/// Composite `src` (whose pixel (0,0) top-left sits at local (ox,oy)) onto the opaque canvas with bilinear
+/// Composite `src` (whose pixel (0,0) top-left sits at local (ox,oy)) onto the PREMULTIPLIED canvas with bilinear
 /// inverse mapping and premultiplied alpha, clipped to the canvas. Only the rotated bbox is visited.
 fn composite<S: Texels>(canvas: &mut RgbaImage, src: &S, ox: f64, oy: f64, pl: &Placement) {
     let (sw, sh) = src.size();
@@ -653,15 +663,15 @@ fn composite<S: Texels>(canvas: &mut RgbaImage, src: &S, ox: f64, oy: f64, pl: &
                 }
                 let inv = 1.0 - (acc[3] / 255.0).min(1.0);
                 let d = &mut row[x * 4..x * 4 + 4];
-                for k in 0..3 {
+                for k in 0..4 {
                     d[k] = (acc[k] + d[k] as f32 * inv).round().clamp(0.0, 255.0) as u8;
                 }
-                d[3] = 255;
             }
         });
 }
 
-/// Straight-alpha blit at an integer position onto the opaque canvas (clipped). Opaque pixels are copied exactly.
+/// Straight-alpha tile blitted at an integer position onto the premultiplied canvas (clipped). Opaque pixels are
+/// copied exactly.
 fn blit(canvas: &mut RgbaImage, tile: &RgbaImage, x: i64, y: i64) {
     let (cw, ch) = (canvas.width() as i64, canvas.height() as i64);
     let (tw, th) = (tile.width() as i64, tile.height() as i64);
@@ -695,7 +705,7 @@ fn blit(canvas: &mut RgbaImage, tile: &RgbaImage, x: i64, y: i64) {
                         for k in 0..3 {
                             d[k] = ((s[k] as u32 * a + d[k] as u32 * (255 - a) + 127) / 255) as u8;
                         }
-                        d[3] = 255;
+                        d[3] = ((a * 255 + d[3] as u32 * (255 - a) + 127) / 255) as u8;
                     }
                 }
             }
@@ -928,6 +938,34 @@ impl SourceCache {
     }
 }
 
+fn unpremultiply(img: &mut RgbaImage) {
+    let buf: &mut [u8] = img;
+    buf.par_chunks_mut(4 * 1024).for_each(|chunk| {
+        for p in chunk.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            if a == 0 {
+                p[..3].fill(0);
+            } else if a < 255 {
+                for k in 0..3 {
+                    p[k] = ((p[k] as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+    });
+}
+
+/// Straight-alpha RGBA flattened onto white (JPEG output).
+fn flatten_on_white(img: &RgbaImage) -> RgbImage {
+    let mut out = RgbImage::new(img.width(), img.height());
+    for (d, s) in out.pixels_mut().zip(img.pixels()) {
+        let a = s[3] as u32;
+        for k in 0..3 {
+            d[k] = ((s[k] as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+        }
+    }
+    out
+}
+
 /// Render the collage. `progress(done, total)` is called once with 0 and after each layer (may be from worker
 /// threads). Layers are prepared in parallel and composited in order.
 pub fn render<F>(req: &ExportRequest, progress: F) -> Result<RgbaImage, String>
@@ -935,7 +973,7 @@ where
     F: Fn(usize, usize) + Sync,
 {
     let (out_w, out_h, k) = output_size(req.doc_width, req.doc_height, req.long_edge)?;
-    let [r, g, b] = parse_color(&req.background)?;
+    let background = parse_background(&req.background)?;
     let total = req.layers.len();
     progress(0, total);
     let done = AtomicUsize::new(0);
@@ -961,7 +999,12 @@ where
         })
         .collect::<Result<_, String>>()?;
 
-    let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba([r, g, b, 255]));
+    // The canvas is kept premultiplied while compositing (identical to straight alpha when the background is opaque).
+    let bg = match background {
+        Some([r, g, b]) => Rgba([r, g, b, 255]),
+        None => Rgba([0, 0, 0, 0]),
+    };
+    let mut canvas = RgbaImage::from_pixel(out_w, out_h, bg);
     for p in &prepared {
         match p {
             Prepared::Empty => {}
@@ -980,10 +1023,14 @@ where
             Prepared::Raster { x, y, img } => blit(&mut canvas, img, *x, *y),
         }
     }
+    if background.is_none() {
+        unpremultiply(&mut canvas);
+    }
     Ok(canvas)
 }
 
-/// Encode to PNG, JPEG (quality clamped to 1..=100) or lossless WebP (quality ignored).
+/// Encode to PNG, JPEG (quality clamped to 1..=100) or lossless WebP (quality ignored). If any pixel is not
+/// opaque, PNG/WebP are written as RGBA and JPEG is flattened onto white; otherwise RGB.
 pub fn encode_to_file(
     img: &RgbaImage,
     format: ExportFormat,
@@ -991,7 +1038,7 @@ pub fn encode_to_file(
     out: &Path,
 ) -> Result<(), String> {
     use std::io::BufWriter;
-    let rgb: RgbImage = img.convert();
+    let has_alpha = img.pixels().any(|p| p[3] != 255);
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Cannot create folder {}: {e}", dir.display()))?;
@@ -1000,17 +1047,31 @@ pub fn encode_to_file(
         std::fs::File::create(out).map_err(|e| format!("Cannot write {}: {e}", out.display()))?;
     let mut w = BufWriter::new(file);
     let res = match format {
-        ExportFormat::Png => rgb.write_to(&mut w, image::ImageFormat::Png),
         ExportFormat::Jpeg => {
+            let rgb: RgbImage = if has_alpha {
+                flatten_on_white(img)
+            } else {
+                img.convert()
+            };
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(1, 100))
                 .encode_image(&rgb)
         }
-        ExportFormat::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut w).encode(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        ),
+        ExportFormat::Png if has_alpha => img.write_to(&mut w, image::ImageFormat::Png),
+        ExportFormat::Png => {
+            let rgb: RgbImage = img.convert();
+            rgb.write_to(&mut w, image::ImageFormat::Png)
+        }
+        ExportFormat::Webp if has_alpha => image::codecs::webp::WebPEncoder::new_lossless(&mut w)
+            .encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8),
+        ExportFormat::Webp => {
+            let rgb: RgbImage = img.convert();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut w).encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+        }
     };
     res.map_err(|e| format!("Cannot encode {}: {e}", out.display()))?;
     use std::io::Write;

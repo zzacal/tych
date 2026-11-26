@@ -26,9 +26,21 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 kamadak-exif = "0.6"
 base64 = "0.23"
 rayon = "1"
+# SIMD resize for previews (export keeps image's Lanczos3).
+fast_image_resize = "6"
+# SIMD JPEG encoder for previews (several times faster than image's encoder).
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+
+# `tauri dev` uses the dev profile: optimise all dependencies (JPEG decode/encode, resize) so previews are not
+# 10-20x slower than release. Our own crate stays at a low opt-level for fast incremental builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
@@ -37,3 +49,29 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Image codecs / resize are the hot path (import previews, export): optimise them for speed even though the rest of
+# the release build is size-optimised ("s" makes JPEG decode noticeably slower).
+# Our crate too: generic resize/codec code is monomorphised here, and export compositing lives here.
+[profile.release.package.tych]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.fast_image_resize]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3

@@ -614,6 +614,110 @@ fn webp_output_decodes() {
 }
 
 #[test]
+fn background_parsing() {
+    for t in ["transparent", "TRANSPARENT", "", "  ", "none", "None"] {
+        assert_eq!(parse_background(t).unwrap(), None, "{t:?}");
+    }
+    assert_eq!(parse_background("#102030").unwrap(), Some([16, 32, 48]));
+    assert!(parse_background("nope").is_err());
+}
+
+/// Red photo on the left half, a half-transparent blue raster on the right, rest empty.
+fn transparent_req(dir: &Path) -> ExportRequest {
+    let a = solid(dir, "red.png", 10, 10, RED);
+    let mut ras = RgbaImage::new(10, 10);
+    ras.pixels_mut().for_each(|p| *p = Rgba([0, 0, 255, 128]));
+    let mut r = req(
+        40.0,
+        20.0,
+        40,
+        vec![
+            cell(0.0, 0.0, 10.0, 10.0, &a, 0.5),
+            ExportLayer::Raster(ExportRaster {
+                x: 20.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                png_base64: png_b64(&ras),
+            }),
+            // half-transparent blue over the opaque red photo
+            ExportLayer::Raster(ExportRaster {
+                x: 5.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                png_base64: png_b64(&ras),
+            }),
+        ],
+    );
+    r.background = "transparent".into();
+    r
+}
+
+#[test]
+fn transparent_background_renders_alpha() {
+    let dir = temp_dir("transparent");
+    let r = transparent_req(&dir);
+    let img = render(&r, |_, _| {}).unwrap();
+    assert_eq!(img.get_pixel(35, 15).0[3], 0, "empty area fully transparent");
+    assert_eq!(img.get_pixel(2, 5).0, [255, 0, 0, 255], "photo opaque");
+    // Straight-alpha colour kept for the half-transparent raster over nothing.
+    let px = img.get_pixel(25, 5).0;
+    assert!((px[3] as i32 - 128).abs() <= 1 && px[2] >= 250 && px[0] <= 2, "{px:?}");
+    // Over the opaque photo the result is opaque and blended.
+    let px = img.get_pixel(7, 5).0;
+    assert_eq!(px[3], 255);
+    assert!(near_tol(img.get_pixel(7, 5), [127, 0, 128], 2), "{px:?}");
+    // Raster over nothing next to the photo (x 10..15): half transparent.
+    assert!((img.get_pixel(12, 5).0[3] as i32 - 128).abs() <= 1);
+    // An opaque colour background is unchanged: alpha 255 everywhere.
+    let mut opaque = r.clone();
+    opaque.background = "#00ff00".into();
+    let o = render(&opaque, |_, _| {}).unwrap();
+    assert!(o.pixels().all(|p| p[3] == 255));
+    assert_eq!(o.get_pixel(35, 15).0, [0, 255, 0, 255]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transparent_export_formats() {
+    let dir = temp_dir("transparent-out");
+    let base = transparent_req(&dir);
+    let out = |fmt: ExportFormat, ext: &str| {
+        let mut r = base.clone();
+        r.format = fmt;
+        r.quality = 95;
+        r.out_path = dir.join(format!("out.{ext}")).to_string_lossy().into_owned();
+        export(&r, |_, _| {}).unwrap();
+        image::open(&r.out_path).unwrap()
+    };
+    // PNG and WebP keep alpha.
+    for (fmt, ext) in [(ExportFormat::Png, "png"), (ExportFormat::Webp, "webp")] {
+        let img = out(fmt, ext);
+        assert!(img.color().has_alpha(), "{ext} must have alpha");
+        let img = img.to_rgba8();
+        assert_eq!(img.get_pixel(35, 15).0[3], 0, "{ext}");
+        assert_eq!(img.get_pixel(2, 5).0, [255, 0, 0, 255], "{ext}");
+        assert!((img.get_pixel(25, 5).0[3] as i32 - 128).abs() <= 1, "{ext}");
+    }
+    // JPEG flattens onto white.
+    let img = out(ExportFormat::Jpeg, "jpg");
+    assert!(!img.color().has_alpha());
+    let img = img.to_rgba8();
+    assert!(near(img.get_pixel(35, 15), WHITE), "{:?}", img.get_pixel(35, 15));
+    assert!(near(img.get_pixel(2, 5), RED));
+    // 50% blue over white
+    assert!(near_tol(img.get_pixel(25, 5), [127, 127, 255], 10), "{:?}", img.get_pixel(25, 5));
+    // Opaque background still writes RGB PNGs.
+    let mut r = base.clone();
+    r.background = "#ffffff".into();
+    r.out_path = dir.join("opaque.png").to_string_lossy().into_owned();
+    export(&r, |_, _| {}).unwrap();
+    assert!(!image::open(&r.out_path).unwrap().color().has_alpha());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn jpeg_quality_honoured() {
     let dir = temp_dir("jpegq");
     let p = dir.join("noise.png");
