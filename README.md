@@ -4,14 +4,21 @@ Drop photos, get a collage instantly, then arrange it however you want. Fully of
 Windows / macOS / Linux via Tauri 2.
 
 What you can do:
-- Freeform canvas: move, resize, rotate (15° snaps, Shift = free) with snapping guides; marquee + Shift/Ctrl multi-select
-- Photos (same photo usable many times), text, rectangles, ellipses
-- Per item: border, corner radius, drop shadow, opacity; photos: crop pan/zoom, flip, brightness/contrast/saturation, B&W,
-  replace, relink, "make background"
-- Layers panel (reorder, hide, lock), align / distribute, duplicate, copy/paste, z-order
-- Arrange (one click, undoable): auto rows or grid templates, for all photos or the selection
-- Canvas shape presets or custom ratio, background colour, fit canvas to content
-- Export PNG / JPEG / WebP at any size, rendered from the original files (Rust); save/open projects; undo/redo everything
+- Infinite workspace — no boundary. Add an optional frame any time (fit to content, print/social presets with
+  orientation flip, drag its edges); export = frame, selection, or everything
+- Move / resize / rotate with snapping to edges, centres, **equal gaps** and equal sizes (+ distance labels on Alt-hover).
+  Ctrl = keep ratio, Alt = resize from centre, hold Space while dragging = no snapping, Shift while rotating = free
+- Photos (same photo usable many times), text, rectangles, ellipses; Ctrl-drag a photo onto another to swap,
+  Alt-drag to duplicate (Ctrl+D repeats the offset), Alt+click / right-click "Select layer" to reach covered items
+- Per item: border, corner radius, drop shadow, opacity; photos: cover/contain, crop pan/zoom (with ghost preview),
+  flip, brightness/contrast/saturation, B&W, replace, relink, size frame to photo
+- Arrange (auto rows / grids) creates a live group: gap, margin, radius sliders re-flow it, drag gutters to resize
+  neighbours, order by name/date/shuffle (repeat reverses). Also pile, pack, straighten, spread evenly, same size
+- Layers panel (reorder, hide, lock, lock position, groups), align / distribute, copy/paste, z-order
+- Frame background: colour, transparent, or a photo (cover/tile, blur)
+- Export PNG / JPEG / WebP sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
+  Rendered from the original files (Rust). Save/open projects, undo/redo everything, crash recovery (autosave)
+- Fast import: placeholders instantly, previews stream in (~0.2 s for eight 12–24 MP photos)
 
 Design & research: `result/` (tech stack, UI design, original prototype). Module contracts: `CONTRACT.md`.
 
