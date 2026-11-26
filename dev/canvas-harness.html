@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>tych canvas harness</title>
+  <style>
+    html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; }
+    body { display: flex; flex-direction: column; }
+    #bar { padding: 6px; display: flex; gap: 6px; align-items: center; border-bottom: 1px solid #ccc; }
+    #stage { flex: 1; min-height: 0; }
+    #log { font-family: monospace; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <button id="fit">Fit</button>
+    <button id="grid">Grid 3x3</button>
+    <button id="auto">Auto</button>
+    <button id="add">+ photo</button>
+    <button id="missing">+ missing</button>
+    <button id="clear">New</button>
+    <span id="log"></span>
+  </div>
+  <div id="stage"></div>
+  <script type="module" src="./canvas-harness.ts"></script>
+</body>
+</html>
