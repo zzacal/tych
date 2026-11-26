@@ -220,6 +220,101 @@ right inspector 260 px / status bar. Port look from the existing shell (keep it 
   list with a 2D canvas (photos: crop/flip/rotation/opacity/radius at least; rasters drawn as given) and downloads.
   `window.__tych = { store, actions, addFiles(files) }`; in Tauri dev keep `window.__tychDev = { store, actions, importPaths, api }`.
 
+
+## v3 — Infinite workspace, optional frame, resize snapping, fast import (SUPERSEDES v2 text where they conflict)
+
+User feedback (binding):
+1. "There's still a white canvas that presupposes a boundary. I don't want a boundary. I want freedom. At any point I
+   should be able to constrain the canvas."
+2. "Holding Ctrl locks the scale to the current ratio" — keep and guarantee this.
+3. "When scaling, elements should line up to other elements too, and get sticky like when translating."
+4. "Significant load time when adding pictures."
+
+### Model (`src/model.ts`, lead — already updated)
+- `DOC_WIDTH` is gone. Document space is unbounded. `ARRANGE_WIDTH = 3000` is the width Arrange uses without a frame.
+- `Project.version = 3`; `canvas = { frame: CanvasFrame | null, background: string | null (null = transparent), padding }`.
+  v2 files migrate in `normalizeProject` (old height → frame {0,0,3000,height}).
+- `arrange.resizeCanvas` → `arrange.resizeFrame`.
+- Helpers: `contentBounds(items)`, `exportRegion(project)` (frame, else visible content bounds + padding, else null),
+  `outputSizeFor(region, longEdge)`.
+
+### Store / arrange (core)
+- Remove `fitCanvasToContent` and `fillCanvas`; old `setCanvas(patch, coalesce)` stays (patch frame/background/padding).
+- New actions:
+  - `setFrame(frame: CanvasFrame | null, coalesce?)` — undoable; null removes the constraint. Clamp w,h >= 20.
+  - `frameToContent()` — frame = exportRegion as if unconstrained (content bounds + padding). No-op without content.
+  - `setFrameAspect(ratio: number)` — if no frame: start from content bounds (+padding) (or a 3000×2250 rect at 0,0 when
+    empty) ; keep the centre and the AREA, set w/h = ratio; then grow uniformly if needed so the frame still contains
+    the starting rect's... no — keep it simple: keep centre and area. Undoable.
+  - `fillFrame(id)` — item frame = canvas frame (rotation 0) and send to back; no-op if no frame (UI disables).
+- `align(ids, op)` with ONE id aligns to the frame; no-op without a frame. Multiple ids: unchanged.
+- `arrange(ids)`: region = frame if set (resizeFrame → frame height follows the arrangement, frame x/y/w kept);
+  else lay out at width ARRANGE_WIDTH with top-left = top-left of the arranged photos' current content bounds
+  (or 0,0 when none), never creating a frame. Grid templates without a frame: use height from resizeFrame logic
+  (cells match avg aspect). `arrangeFrames()` gets a `region: {x,y,width,height}` instead of `canvas`.
+- `addAssets(assets, at?)`: first photos in an empty collage → auto-rows at ARRANGE_WIDTH starting at the frame's
+  top-left if a frame exists (arranged into it), else at (0,0). Otherwise default frames centred on `at` (the shell
+  passes the current view centre), cascading. `defaultPhotoFrame(aspect, center, index)`: w = 900 doc units
+  (h by aspect, max 900 on the long side), centred at `center` + index*60.
+- `addText(at?)`, `addShape(type, at?)`: centred on `at` (view centre from shell) — no canvas dependency.
+- UIState gains `editingFrame: boolean` (UI-only) with `actions.setEditingFrame(on)`; entering it clears selection/crop/text edit.
+- Tests updated accordingly (migration v2→v3, frame actions, arrange with/without frame, align to frame).
+
+### Canvas
+- Infinite pasteboard (neutral grey, follows OS light/dark). NO white canvas rect when unconstrained. Instead draw the
+  implied export region (exportRegion) as a thin dashed outline only (so the user knows what export will contain).
+  If background is a colour, do NOT paint it in unconstrained mode except inside that dashed outline at low emphasis
+  is NOT needed — keep the workspace plain; paint the background colour only inside a set frame.
+- With a frame: draw it as a rect filled with the background colour (checkerboard when background is null), items
+  drawn on top; items outside the frame dimmed (existing evenodd overlay, but around the frame).
+- Frame editing (`getUI().editingFrame`): a Konva.Transformer on a frame proxy rect (8 anchors, no rotation), drag
+  inside the frame moves it, Ctrl/Cmd (or Shift) keeps ratio, snaps to item edges/centres with the same guides,
+  commits via `actions.setFrame(.., true)`. Items not interactive while editing the frame. Esc exits (shell).
+  Double-click the frame edge area (or the dashed region) is NOT required.
+- **Resize snapping**: while dragging any Transformer anchor (items AND frame), snap the moving edge(s) to other visible
+  items' rotatedBounds edges/centres and to the frame edges/centre (threshold 6 screen px, Alt disables, same magenta
+  guides). Implement via `anchorDragBoundFunc` / `boundBoxFunc` for items with rotation ≡ 0 mod 90; for other
+  rotations no resize snapping. With ratio lock active, snap the dominant axis and derive the other from the ratio.
+- **Ratio lock**: holding Ctrl/Cmd while dragging ANY anchor (corner or side) keeps the item's current w/h ratio.
+  Keep the current behaviour that users already like; make sure Ctrl works on side anchors too.
+- New API: `viewCenter(): {x, y}` (doc coords of the viewport centre). `fitView()` fits contentBounds ∪ frame (or a
+  3000×2250 rect at 0,0 when empty) with padding.
+- Empty state text: "Drop photos here, or use Add photos" (centred in viewport).
+
+### Shell
+- Inspector *Canvas* section (nothing selected):
+  - "Frame: none — exporting everything (W×H)" or "Frame: W×H" line.
+  - Buttons: "Add frame" (= frameToContent, then setEditingFrame(true)), "Edit frame" toggle, "Frame to content",
+    "Remove frame"; ratio presets (1:1, 4:5, 3:2, 2:3, 4:3, 3:4, 16:9, 9:16, A4 landscape/portrait, Letter
+    landscape/portrait) + custom W:H → setFrameAspect; numeric X/Y/W/H of the frame (coalesced setFrame).
+  - Background: colour input + "Transparent" checkbox (null). Padding (used when unconstrained).
+  - Arrange: template, gap, margin, fill/pad (only with a frame), "Resize frame to fit" (only with a frame), Arrange button.
+  - Export: unchanged plus output size from `outputSizeFor(exportRegion(p), longEdge)`; disable Export when region is null.
+- Remove "Fit canvas to content" / "Make background" naming → "Fill frame" (disabled without frame).
+- Toolbar adds "Frame" toggle button (setEditingFrame). Add photos/text/shapes pass `canvas.viewCenter()` as `at`.
+- Esc order: text edit → crop → frame edit → selection.
+- Exporter: region = exportRegion(p); translate every layer by (-region.x, -region.y); docWidth/docHeight = region
+  w/h; background = p.canvas.background ?? 'transparent'; JPEG with transparent background → Rust flattens to white.
+  Rasterized items need the same translation.
+- Status bar: "N items · frame W×H | no frame (export W×H) · output W×H px · Saved/Unsaved".
+- **Import speed**: items must appear INSTANTLY after `import_images` returns (grey placeholders), previews stream in;
+  load previews with bounded concurrency (navigator.hardwareConcurrency, max 6) and tray thumbnails first
+  (they're tiny); never block the UI thread; decode with `img.decode()` before swapping in.
+
+### Rust
+- `background: "transparent"` (also accept "" / "none") → transparent RGBA canvas; PNG/WebP keep alpha; JPEG flattens
+  onto white. Test it.
+- **Preview performance** (the user's import is slow): measure first with realistic inputs (generate ~12 MP JPEGs,
+  e.g. 4032×3024 q90, and a 24 MP one) in a test/bench, both dev and release profile. Then:
+  - `[profile.dev.package."*"] opt-level = 3` in Cargo.toml (dev builds decode images ~10-30× faster).
+  - One decode per file produces BOTH cached sizes: when any preview size is requested and not cached, decode once,
+    write the requested size and the other standard size (256 and 2048) to the cache. Per-path lock so concurrent
+    requests for the same file don't decode twice.
+  - Fast resize: use `fast_image_resize` (or image's `thumbnail` for the large → small step) instead of Lanczos3 on the
+    full original; for JPEG sources consider DCT-domain downscale if available in the decoder in use.
+  - `import_images` must stay header-only (no full decode) — verify.
+  Report before/after timings (ms per 12 MP photo, dev and release).
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),

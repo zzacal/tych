@@ -34,9 +34,9 @@ export interface ExportRaster {
 export type ExportLayer = ExportPhoto | ExportRaster;
 
 export interface ExportRequest {
-  docWidth: number;
+  docWidth: number;     // export region size in doc units; the frontend translates layers so the region starts at 0,0
   docHeight: number;
-  background: string;   // "#rrggbb"
+  background: string;   // "#rrggbb", or "transparent" (PNG/WebP keep alpha; JPEG flattens onto white)
   longEdge: number;     // output pixels of the longer side
   format: ExportFormat;
   quality: number;      // 1..100, jpeg/webp

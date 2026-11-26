@@ -1,9 +1,12 @@
-// Shared data model (v2). SINGLE SOURCE OF TRUTH — do not change without updating CONTRACT.md.
-// Everything is freeform: every item has its own frame. "Arrange" (auto rows / grids) is a one-shot action
-// that rewrites frames. Geometry is in document units: canvas width is always DOC_WIDTH.
+// Shared data model (v3). SINGLE SOURCE OF TRUTH — do not change without updating CONTRACT.md.
+// Infinite workspace: items live anywhere in unbounded document space (units ≈ px at 100% zoom).
+// There is NO canvas boundary unless the user adds an optional frame (Project.canvas.frame).
+// Export region = the frame if set, else the bounds of all visible items + canvas.padding (see exportRegion()).
+// "Arrange" (auto rows / grids) is a one-shot action that rewrites item frames.
 // Output pixel size is NOT part of the document; it is an export parameter (export.longEdge).
 
-export const DOC_WIDTH = 3000;
+/** Width used by Arrange when there is no frame (and for the first import). */
+export const ARRANGE_WIDTH = 3000;
 
 export type ItemKind = 'photo' | 'text' | 'shape';
 export type Template = 'auto-rows' | 'grid-auto' | '1x2' | '2x1' | '1x3' | '3x1' | '2x2' | '2x3' | '3x2' | '3x3' | 'big-left' | 'big-top';
@@ -87,10 +90,17 @@ export interface ItemPatch {
   hidden?: boolean;
 }
 
+/** Optional export frame ("constrain the canvas"), axis-aligned, document units. */
+export interface CanvasFrame { x: number; y: number; w: number; h: number }
+
 export interface Project {
-  version: 2;
-  canvas: { height: number; background: string };                 // width is DOC_WIDTH
-  arrange: { template: Template; gap: number; margin: number; fit: FitMode; resizeCanvas: boolean }; // settings for the Arrange action
+  version: 3;
+  canvas: {
+    frame: CanvasFrame | null;    // null = unconstrained (default)
+    background: string | null;    // '#rrggbb', or null = transparent (PNG/WebP; JPEG flattens onto white)
+    padding: number;              // space around content in the export region when unconstrained
+  };
+  arrange: { template: Template; gap: number; margin: number; fit: FitMode; resizeFrame: boolean }; // settings for the Arrange action
   export: { longEdge: number; format: ExportFormat; quality: number };
   assets: Asset[];   // everything in the tray (a photo can be used by several items)
   items: Item[];     // z-order: first = bottom, last = top
@@ -98,9 +108,9 @@ export interface Project {
 
 export function defaultProject(): Project {
   return {
-    version: 2,
-    canvas: { height: 2250, background: '#ffffff' },
-    arrange: { template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeCanvas: true },
+    version: 3,
+    canvas: { frame: null, background: '#ffffff', padding: 48 },
+    arrange: { template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeFrame: true },
     export: { longEdge: 3000, format: 'jpeg', quality: 92 },
     assets: [],
     items: [],
@@ -117,7 +127,7 @@ export const defaultText = (): TextProps => ({
 export const defaultShape = (type: ShapeProps['type'] = 'rect'): ShapeProps => ({ type, fill: '#e0e0e0' });
 
 /** Fill in fields missing from older/partial project files. Items without frames get w=h=0 (the store re-arranges those). */
-export function normalizeProject(p: Partial<Omit<Project, 'items'>> & { items?: Partial<Item>[] }): Project {
+export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> & { version?: number; items?: Partial<Item>[] }): Project {
   const d = defaultProject();
   const items = (p.items ?? []).map((it, n) => {
     const kind: ItemKind = it.kind ?? 'photo';
@@ -132,10 +142,14 @@ export function normalizeProject(p: Partial<Omit<Project, 'items'>> & { items?: 
     if (kind === 'shape') base.shape = { ...defaultShape(), ...(it.shape ?? {}) };
     return base;
   });
+  // v2 files had canvas {height, background} with an implicit 0..3000 wide canvas → becomes an explicit frame.
+  const c = (p.canvas ?? {}) as Partial<Project['canvas']> & { height?: number };
+  const frame = c.frame !== undefined ? c.frame : typeof c.height === 'number' ? { x: 0, y: 0, w: ARRANGE_WIDTH, h: c.height } : d.canvas.frame;
+  const a = (p.arrange ?? {}) as Partial<Project['arrange']> & { resizeCanvas?: boolean };
   return {
-    version: 2,
-    canvas: { ...d.canvas, ...(p.canvas ?? {}) },
-    arrange: { ...d.arrange, ...(p.arrange ?? {}) },
+    version: 3,
+    canvas: { frame, background: c.background !== undefined ? c.background : d.canvas.background, padding: c.padding ?? d.canvas.padding },
+    arrange: { ...d.arrange, ...a, resizeFrame: a.resizeFrame ?? a.resizeCanvas ?? d.arrange.resizeFrame },
     export: { ...d.export, ...(p.export ?? {}) },
     assets: p.assets ?? [],
     items,
@@ -178,3 +192,29 @@ export function applyAdjustPixel(r: number, g: number, b: number, a: Adjust): [n
 
 export const isNeutralAdjust = (a?: Adjust) =>
   !a || (a.brightness === 0 && a.contrast === 0 && a.saturation === 0 && !a.grayscale && !a.flipX && !a.flipY);
+
+/** Union of rotatedBounds of the given items (null if none). */
+export function contentBounds(items: readonly Item[]): CanvasFrame | null {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const it of items) {
+    if (it.hidden || it.frame.w <= 0 || it.frame.h <= 0) continue;
+    const b = rotatedBounds(it.frame);
+    x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
+  }
+  return x0 === Infinity ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/** What gets exported: the frame, else visible content bounds + padding (null when there is nothing to export). */
+export function exportRegion(p: Readonly<Project>): CanvasFrame | null {
+  if (p.canvas.frame) return p.canvas.frame;
+  const b = contentBounds(p.items);
+  if (!b) return null;
+  const pad = p.canvas.padding;
+  return { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad };
+}
+
+/** Output pixel size for a region (same formula as the Rust export). */
+export function outputSizeFor(region: { w: number; h: number }, longEdge: number) {
+  const k = longEdge / Math.max(region.w, region.h, 1e-9);
+  return { k, w: Math.max(1, Math.round(region.w * k)), h: Math.max(1, Math.round(region.h * k)) };
+}
