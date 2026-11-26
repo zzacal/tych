@@ -3,7 +3,7 @@
 //   selection        → Position, Style, (Photo | Text | Shape when every selected item is that kind), Layout
 // Controls are built once; render() only updates values and never touches the control that has focus,
 // so typing / dragging is not interrupted by store updates. Live edits are coalesced into one undo step.
-import { actions, getItem, getProject, getUI, subscribe } from './store';
+import { actions, getItem, getProject, getUI, subscribe, type ArrangeOrder, type GroupPatch } from './store';
 import {
   contentBounds, defaultCrop, exportRegion, rotatedBounds,
   type AlignOp, type BackgroundImage, type ExportFormat, type FitMode, type Item, type ItemPatch, type LayoutGroup, type PhotoFit, type Template, type ZOp,
@@ -14,7 +14,6 @@ import {
   FRAME_PRESETS, describeSize, matchPreset, parseSizeSpec, presetRatio, presetSizeSpec, reshapeKeepArea, resolveSizeSpec,
   type FramePreset, type Orientation,
 } from './exportsize';
-import { act, arrangeWith, has, normalize, straighten, type ArrangeOrder, type V4Actions } from './v4';
 
 export interface InspectorHandlers {
   arrange(): void;
@@ -24,7 +23,6 @@ export interface InspectorHandlers {
   copyPng(): void;
 }
 
-const NEEDS = 'Not available in this build yet';
 
 /** Crop aspect presets for a photo frame (follow the frame's orientation; Circle = 1:1 + radius 50%). */
 const CROP_ASPECTS: [string, number, string][] = [
@@ -485,16 +483,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const aspectRow = row(secPhoto, 'Aspect', aspectSel);
   aspectRow.title = 'Reshape the frame (keeps centre and area; follows the frame orientation). Circle = 1:1 with 50% radius.';
   const btnSizeToPhoto = button('Size frame to photo', () => {
-    const f = act('sizeFrameToPhoto');
-    const key = `inspector-once:size2photo:${++onceSeq}`;
-    for (const it of selected().filter(freeToReshape)) {
-      if (f) { f(it.id); continue; }
-      const a = getProject().assets.find(x => x.id === it.assetId);
-      if (!a) continue;
-      const fr0 = it.frame, long = Math.max(fr0.w, fr0.h), ar = a.width / a.height;
-      const w = ar >= 1 ? long : long * ar, hh = ar >= 1 ? long / ar : long;
-      actions.updateItem(it.id, { frame: { x: fr0.x + fr0.w / 2 - w / 2, y: fr0.y + fr0.h / 2 - hh / 2, w, h: hh }, crop: defaultCrop() }, key);
-    }
+    for (const it of selected().filter(freeToReshape)) actions.sizeFrameToPhoto(it.id);
   }, 'Give the frame the photo’s own aspect ratio (keeps the centre and the long side)');
   buttons(secPhoto, btnSizeToPhoto);
   const [czR, czN] = slider({ min: 1, max: 8, step: 0.01, digits: 2 }, () => first()?.crop?.zoom ?? null,
@@ -583,9 +572,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   };
   const groupInfo = h('div', { className: 'hint' });
   secGroup.appendChild(groupInfo);
-  const setGroup = (patch: Parameters<V4Actions['setGroup']>[1], key: string | false) => {
-    const g = group(), f = act('setGroup');
-    if (g && f) f(g.id, patch, key ? `inspector:group:${g.id}:${key}` : false);
+  const setGroup = (patch: GroupPatch, key: string | false) => {
+    const g = group();
+    if (g) actions.setGroup(g.id, patch, key ? `inspector:group:${g.id}:${key}` : false);
   };
   const gTpl = choice(TEMPLATES, () => group()?.template ?? 'auto-rows', v => setGroup({ template: v as Template }, false));
   row(secGroup, 'Template', gTpl);
@@ -600,7 +589,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const reorderGroup = (order: ArrangeOrder) => {
     const g = group();
     if (!g) return;
-    const id = arrangeWith(g.itemIds.slice(), { order });   // no template → the store keeps the group's own settings
+    const id = actions.arrange(g.itemIds.slice(), { order });   // no template → the store keeps the group's own settings
     if (typeof id === 'string') actions.select((getProject().groups ?? []).find(x => x.id === id)?.itemIds.slice() ?? getUI().selection.slice());
   };
   const gByName = button('By name', () => reorderGroup('name'), 'Re-run the layout ordered by file name (again = reverse)');
@@ -608,15 +597,12 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const gShuffle = button('Shuffle', () => reorderGroup('shuffle'), 'Re-run the layout in a random order (undoable)');
   buttons(secGroup, gByName, gByDate, gShuffle);
   const gSelectAll = button('Select group', () => { const g = group(); if (g) actions.select(g.itemIds.slice()); });
-  const gUngroup = button('Ungroup', () => { const g = group(), f = act('ungroup'); if (g && f) f(g.id); }, 'Keep the frames, stop treating these photos as one layout');
+  const gUngroup = button('Ungroup', () => { const g = group(); if (g) actions.ungroup(g.id); }, 'Keep the frames, stop treating these photos as one layout');
   buttons(secGroup, gSelectAll, gUngroup);
   syncs.push(() => {
     const g = group();
     if (!g) return;
     groupInfo.textContent = `${g.itemIds.length} photos · ${TEMPLATES.find(t => t[0] === g.template)?.[1] ?? g.template}`;
-    const live = has('setGroup');
-    for (const c of [gTpl, ggR, ggN, gmR, gmN, grR, grN, gFit]) { c.disabled = !live; c.title = live ? '' : NEEDS; }
-    gUngroup.disabled = !has('ungroup');
     gSelectAll.disabled = getUI().selection.length === g.itemIds.length;
   });
 
@@ -626,23 +612,17 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   let normFrom: 'first' | 'average' = 'first';
   const fromSel = choice([['first', 'First selected'], ['average', 'Average']], () => normFrom, v => { normFrom = v as 'first' | 'average'; });
   row(secTidy, 'Match from', fromSel);
-  const norm = (dim: 'height' | 'width' | 'area') => normalize(tidyIds(), dim, normFrom);
+  const norm = (dim: 'height' | 'width' | 'area') => actions.normalize(tidyIds(), dim, normFrom);
   secTidy.appendChild(h('div', { className: 'sub', textContent: 'Make the same' }));
   secTidy.appendChild(h('div', { className: 'grid3' },
     button('Height', () => norm('height'), 'Same height: give every selected item the same height (keeps centre and shape)'),
     button('Width', () => norm('width'), 'Same width: give every selected item the same width (keeps centre and shape)'),
     button('Size', () => norm('area'), 'Same size: give every selected item the same area (keeps centre and shape)')));
-  const tPile = button('Pile', () => act('pile')?.(tidyIds()), 'Scatter into an overlapping pile with small random rotations');
-  const tStraight = button('Straighten', () => straighten(tidyIds()), 'Set rotation to 0');
-  const tSpread = button('Spread evenly', () => act('spreadEvenly')?.(tidyIds()), 'Remove overlaps, moving items as little as possible');
-  const tPack = button('Pack', () => act('pack')?.(tidyIds()), 'Pack tightly around the current centre, using the arrange gap');
+  const tPile = button('Pile', () => actions.pile(tidyIds()), 'Scatter into an overlapping pile with small random rotations');
+  const tStraight = button('Straighten', () => actions.straighten(tidyIds()), 'Set rotation to 0');
+  const tSpread = button('Spread evenly', () => actions.spreadEvenly(tidyIds()), 'Remove overlaps, moving items as little as possible');
+  const tPack = button('Pack', () => actions.pack(tidyIds()), 'Pack tightly around the current centre, using the arrange gap');
   secTidy.appendChild(h('div', { className: 'grid2 tidy' }, tPile, tStraight, tSpread, tPack));
-  syncs.push(() => {
-    for (const [b, n] of [[tPile, 'pile'], [tSpread, 'spreadEvenly'], [tPack, 'pack']] as const) {
-      b.disabled = !has(n);
-      if (!has(n)) b.title = NEEDS;
-    }
-  });
 
   // ----- Layout: align / distribute / order -----
   const secLayout = section('Align');

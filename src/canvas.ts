@@ -6,9 +6,9 @@
 // Owner: canvas worker. See CONTRACT.md § Canvas, § v3 Canvas and § v4 Canvas.
 import Konva from 'konva';
 import { contentBounds, exportRegion, photoPlacement, rotatedBounds } from './model';
-import type { CanvasFrame, FrameRect, Item, LayoutGroup } from './model';
+import type { CanvasFrame, FrameRect, Item, LayoutGroup, Project } from './model';
 import { actions, getItem, getProject, getUI, subscribe } from './store';
-import { buildItemNode, localImageAttrs, updateItemNode, type RenderCtx } from './render';
+import { buildItemNode, localImageAttrs, renderBackground, updateItemNode, type RenderCtx } from './render';
 import { measure, snapMove, snapResize, type Guide } from './snapping';
 
 export interface CanvasApi {
@@ -157,6 +157,10 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const docRoot = new Konva.Group({ listening: false });
   const checker = checkerCanvas();
   const frameBg = new Konva.Rect({ x: 0, y: 0, listening: false, visible: false });
+  // frame background photo (cover / tile, blurred): pre-rendered offscreen bitmap, drawn scaled to the frame
+  const bgPhoto = new Konva.Image({ image: undefined, x: 0, y: 0, listening: false, visible: false });
+  let bgPhotoKey = '';
+  let bgPhotoImg: HTMLImageElement | null = null;
   const itemsGroup = new Konva.Group({ listening: false });
   const frameBox: Box = { x: 0, y: 0, w: 0, h: 0 };
   const dim = new Konva.Shape({
@@ -190,7 +194,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   });
   const ghostImg = new Konva.Image({ image: undefined, opacity: GHOST_OPACITY, listening: false });
   cropGhost.add(ghostImg);
-  docRoot.add(frameBg, itemsGroup, dim, frameBorder, cropGhost);
+  docRoot.add(frameBg, bgPhoto, itemsGroup, dim, frameBorder, cropGhost);
   docLayer.add(docRoot);
 
   // --- ui layer: doc-space overlays (guides, outlines, gutters) + screen-space ones (transformer, marquee)
@@ -403,6 +407,35 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     return 'l';
   }
 
+  /** Frame background photo: regenerated only when the image, the settings or the frame size change (and not while
+   *  the frame is being resized — the old bitmap is stretched until transformend). */
+  function syncBgPhoto(project: Readonly<Project>) {
+    const frame = project.canvas.frame, bg = project.canvas.backgroundImage;
+    const asset = bg ? ctx.getAsset(bg.assetId) : undefined;
+    if (!frame || !bg || !asset || asset.missing || frame.w <= 0 || frame.h <= 0) { bgPhoto.visible(false); return; }
+    const img = ctx.getImage(bg.assetId);
+    if (!img) {
+      if (!requested.has(bg.assetId)) { requested.add(bg.assetId); ctx.requestImage(bg.assetId); }
+      bgPhoto.visible(false);
+      return;
+    }
+    requested.delete(bg.assetId);
+    if (!(img.complete && img.naturalWidth > 0)) {
+      if (!waiting.has(img)) { waiting.add(img); img.addEventListener('load', schedule, { once: true }); }
+      bgPhoto.visible(false);
+      return;
+    }
+    const key = [bg.mode, bg.blur, bg.mode === 'tile' ? bg.tileSize : 0, frame.w, frame.h, img.naturalWidth, img.naturalHeight].join('|');
+    const resizing = rs?.kind === 'frame' && !!bgPhoto.image();
+    if ((key !== bgPhotoKey || img !== bgPhotoImg) && !resizing) {
+      bgPhotoKey = key; bgPhotoImg = img;
+      bgPhoto.image(renderBackground(img, img.naturalWidth, img.naturalHeight, frame.w, frame.h, bg));
+    }
+    bgPhoto.position({ x: frame.x, y: frame.y });
+    bgPhoto.size({ width: frame.w, height: frame.h });
+    bgPhoto.visible(true);
+  }
+
   const swappingId = () => (drag?.mode === 'move' && drag.special === 'swap' && drag.started ? drag.hit : null);
 
   function reconcile(items: readonly Item[], editingId: string | null) {
@@ -531,6 +564,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       frameTr.visible(false);
     }
 
+    syncBgPhoto(project);
     reconcile(project.items, editor?.id ?? ui.editingText ?? null);
     syncTransformer(project.items);
 

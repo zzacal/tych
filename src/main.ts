@@ -1,6 +1,6 @@
 // App shell: wires store, canvas, tray, layers, inspector, toolbar, dialogs, export and keyboard shortcuts.
 import * as store from './store';
-import { actions, getAsset, getItem, getProject, getUI, subscribe, undo, redo, canUndo, canRedo } from './store';
+import { actions, getAsset, getItem, getProject, getUI, subscribe, undo, redo, canUndo, canRedo, type ArrangeOrder } from './store';
 import * as api from './api';
 import { createCanvas, type CanvasApi } from './canvas';
 import type { RenderCtx } from './render';
@@ -10,7 +10,6 @@ import { createInspector } from './inspector';
 import { createToolbar, TEMPLATES } from './toolbar';
 import { buildExportRequest, outputSize, setSizeSpec, type ExportScope } from './exporter';
 import { contentBounds, type Asset, type Project } from './model';
-import { act, arrangeWith, has, nudgeResize, straighten, v4canvas, type ArrangeOrder } from './v4';
 import {
   isTauri, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
   askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, setWindowTitle,
@@ -321,11 +320,11 @@ const arrangeTargets = () => {
 const tidyTargets = () => (getUI().selection.length >= 2 ? getUI().selection.slice() : null);
 function tidy(op: 'pack' | 'pile' | 'straighten' | 'spreadEvenly') {
   const ids = tidyTargets();
-  if (op === 'straighten') { straighten(ids ?? getProject().items.map(it => it.id)); return; }
-  act(op)?.(ids);
+  if (op === 'straighten') { actions.straighten(ids ?? getProject().items.map(it => it.id)); return; }
+  actions[op](ids);
 }
 function arrangeOrdered(order: ArrangeOrder) {
-  arrangeWith(arrangeTargets(), { order });
+  actions.arrange(arrangeTargets(), { order });
 }
 function arrangeLabel() {
   const n = getUI().selection.filter(id => getItem(id)?.kind === 'photo').length;
@@ -360,7 +359,7 @@ const toolbar = createToolbar($('toolbar'), {
   setTemplate: t => actions.setArrange({ template: t }),
   tidy,
   arrangeOrdered,
-  canTidy: op => op === 'straighten' || has(op),
+  canTidy: () => true,
   canOrder: () => true,
   fitView: () => canvas?.fitView(),
   zoom100: () => canvas?.zoomTo100(),
@@ -467,7 +466,7 @@ function updateChrome() {
 }
 
 createTray($('tray'), { stage: stageEl, canvas: () => canvas, relink: id => void relink(id), remove: id => void removeAsset(id), loadThumb });
-createLayers($('layers'), { hover: id => v4canvas(canvas).setHoverHighlight?.(id) });
+createLayers($('layers'), { hover: id => canvas?.setHoverHighlight(id) });
 createInspector($('inspector'), {
   arrange: arrangeNow, replacePhoto: id => void replacePhoto(id),
   exportImage: () => void exportImage(), exportSelection, copyPng: () => void copyPng(),
@@ -483,13 +482,9 @@ recenter.title = 'Bring the collage back into view (Shift+1)';
 recenter.hidden = true;
 recenter.addEventListener('click', () => { fitAll(); recenter.blur(); });
 stageEl.appendChild(recenter);
-{
-  const cv = v4canvas(canvas);
-  if (cv.onOffscreenChange) cv.onOffscreenChange(off => { recenter.hidden = !off; });
-  else if (cv.isContentOffscreen) setInterval(() => { recenter.hidden = !cv.isContentOffscreen!(); }, 500);
-}
-function fitAll() { const cv = v4canvas(canvas); if (cv.fitAll) cv.fitAll(); else canvas?.fitView(); }
-function fitSelection() { const cv = v4canvas(canvas); if (cv.fitSelection) cv.fitSelection(); else canvas?.fitView(); }
+canvas.onOffscreenChange(off => { recenter.hidden = !off; });
+function fitAll() { canvas?.fitAll(); }
+function fitSelection() { canvas?.fitSelection(); }
 
 let lastItemCount = 0;
 subscribe(() => {
@@ -546,7 +541,7 @@ window.addEventListener('keydown', e => {
   const sel = getUI().selection;
   if (mod && e.altKey && !typing && e.code === 'KeyG') {
     e.preventDefault();
-    act('frameSelection')?.(sel.slice());
+    actions.frameSelection(sel.slice());
     return;
   }
   if (mod && !e.altKey) {
@@ -560,7 +555,7 @@ window.addEventListener('keydown', e => {
     else if (k === 'e') void exportImage();
     else if (typing) handled = false;                        // leave text-editing undo / copy / select-all to the field
     else if (k === 'c' && e.shiftKey) void copyPng();
-    else if (arrow) { if (sel.length) { const st = e.shiftKey ? 50 : 10; nudgeResize(sel.slice(), arrow[0] * st, arrow[1] * st); } }
+    else if (arrow) { if (sel.length) { const st = e.shiftKey ? 50 : 10; actions.nudgeResize(sel.slice(), arrow[0] * st, arrow[1] * st); } }
     else if (k === 'z' && e.shiftKey) redo();
     else if (k === 'z') undo();
     else if (k === 'y') redo();
@@ -569,8 +564,8 @@ window.addEventListener('keydown', e => {
     else if (k === 'v') actions.paste();
     else if (k === 'd') {
       // after an Alt-drag duplicate (or a previous Ctrl+D), repeat its offset + rotation; else plain duplicate
-      const again = act('duplicateRepeat')?.();
-      if (!again?.length && sel.length) actions.duplicate(sel.slice());
+      const again = actions.duplicateRepeat();
+      if (!again.length && sel.length) actions.duplicate(sel.slice());
     }
     else if (k === 'g') arrangeNow();
     else if (k === '0') canvas?.fitView();

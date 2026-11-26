@@ -1,6 +1,6 @@
 // Toolbar buttons. Pure view: handlers are supplied by main.ts.
 import type { Template } from './model';
-import type { ArrangeOrder } from './v4';
+import type { ArrangeOrder } from './store';
 
 export type TidyOp = 'pack' | 'pile' | 'straighten' | 'spreadEvenly';
 

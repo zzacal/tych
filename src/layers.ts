@@ -4,7 +4,6 @@
 // member) with an Ungroup button; hovering a row highlights the item on the canvas.
 import { actions, getProject, getUI, subscribe } from './store';
 import type { Item, LayoutGroup } from './model';
-import { act } from './v4';
 
 const DRAG_THRESHOLD = 4;
 
@@ -176,7 +175,7 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
     const ungroup = textButton('ungroup');
     ungroup.textContent = 'Ungroup';
     ungroup.title = 'Keep the frames, stop treating these photos as one layout';
-    ungroup.addEventListener('click', () => act('ungroup')?.(gid));
+    ungroup.addEventListener('click', () => actions.ungroup(gid));
     el.addEventListener('click', e => {
       if ((e.target as HTMLElement).closest('button')) return;
       const g = (getProject().groups ?? []).find(x => x.id === gid);
@@ -219,7 +218,6 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
         if (!r) { r = makeGroupRow(e.g.id); groupRows.set(e.g.id, r); }
         r.name.textContent = `Group (${e.n})`;
         r.name.title = `Layout group of ${e.n} photos — click to select them all`;
-        r.ungroup.disabled = !act('ungroup');
         r.el.classList.toggle('selected', e.g.itemIds.length > 0 && e.g.itemIds.every(id => sel.has(id)));
         node = r.el;
       } else {

@@ -403,3 +403,112 @@ export async function rasterizeItem(item: Item, ctx: RenderCtx, scale: number): 
   }
 }
 
+
+// ---------------------------------------------------------------- frame background photo
+// Same model as the Rust export (`render_background`): cover = scale to cover the region (+3σ overscan on every side,
+// so a blur never fades the edges), centred; tile = repeat from the region's top-left, `tileSize` doc units wide
+// (height by the photo's aspect); blur = gaussian sigma blur/2 doc units. Rendered once into a small offscreen canvas
+// (long edge <= maxEdge px, and reduced further for big blurs so sigma ≈ 2 px) and drawn scaled to the frame.
+
+export const BG_MAX_EDGE = 2048;
+/** Long-edge cap for a blurred background when the blur runs on the CPU (Konva stack blur). */
+export const BG_MAX_EDGE_CPU_BLUR = 1024;
+
+let nativeBlur: boolean | undefined;
+/** Override the native-blur detection (undefined = detect again). For tests / debugging. */
+export function setNativeCanvasBlur(v: boolean | undefined) { nativeBlur = v; }
+function nativeCanvasBlur(): boolean {
+  if (nativeBlur === undefined) {
+    const g = document.createElement('canvas').getContext('2d') as (CanvasRenderingContext2D & { filter?: string }) | null;
+    nativeBlur = !!g && typeof g.filter === 'string' && ((g.filter = 'blur(2px)'), g.filter === 'blur(2px)');
+  }
+  return nativeBlur;
+}
+
+export interface BackgroundPlan {
+  res: number;     // bitmap px per doc unit
+  w: number;       // bitmap size of the frame region
+  h: number;
+  pad: number;     // overscan px on every side (3σ when blurred)
+  sigma: number;   // gaussian sigma in bitmap px (0 = no blur)
+  radius: number;  // Konva stack-blur radius matching sigma
+}
+
+/** Stack blur radius whose kernel variance r(r+2)/6 equals sigma². */
+export function stackBlurRadius(sigma: number): number {
+  return sigma > 0 ? Math.max(1, Math.round(Math.sqrt(1 + 6 * sigma * sigma) - 1)) : 0;
+}
+
+export function backgroundPlan(fw: number, fh: number, blur: number, maxEdge = BG_MAX_EDGE): BackgroundPlan {
+  const long = Math.max(fw, fh, 1e-6);
+  const res0 = maxEdge / long;
+  const sigmaDoc = Number.isFinite(blur) ? Math.max(0, blur) / 2 : 0;
+  const sigma0 = sigmaDoc * res0;
+  if (sigma0 < 0.3) return { res: res0, w: Math.max(1, Math.round(fw * res0)), h: Math.max(1, Math.round(fh * res0)), pad: 0, sigma: 0, radius: 0 };
+  const res = sigma0 > 2 ? res0 / (sigma0 / 2) : res0;
+  const sigma = sigmaDoc * res;
+  return { res, w: Math.max(1, Math.round(fw * res)), h: Math.max(1, Math.round(fh * res)), pad: Math.ceil(3 * sigma), sigma, radius: stackBlurRadius(sigma) };
+}
+
+/** Rendered background for an fw×fh doc-unit frame; draw it scaled to fw×fh. */
+export function renderBackground(
+  img: CanvasImageSource, iw: number, ih: number, fw: number, fh: number,
+  bg: { mode: 'cover' | 'tile'; blur: number; tileSize: number }, maxEdge = BG_MAX_EDGE,
+): HTMLCanvasElement {
+  // Blur: the 2D context's native gaussian `filter` where available (GPU, exact); else Konva's stack blur filter at a
+  // smaller bitmap (it runs on the CPU).
+  const native = nativeCanvasBlur();
+  const pl = backgroundPlan(fw, fh, bg.blur, native ? maxEdge : Math.min(maxEdge, BG_MAX_EDGE_CPU_BLUR));
+  const PW = pl.w + 2 * pl.pad, PH = pl.h + 2 * pl.pad;
+  const work = document.createElement('canvas');
+  work.width = PW; work.height = PH;
+  const g = work.getContext('2d', { willReadFrequently: pl.radius > 0 && !native })!;
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = 'high';
+  if (iw > 0 && ih > 0) {
+    if (bg.mode === 'tile') {
+      const tileDoc = Number.isFinite(bg.tileSize) && bg.tileSize > 0 ? bg.tileSize : 400;
+      // exact (fractional) tile size: the bitmap is low-res, rounding here would drift the grid visibly
+      const tw = Math.max(1 / 8, tileDoc * pl.res), th = Math.max(1 / 8, tileDoc * pl.res * ih / iw);
+      const x0 = pl.pad - Math.ceil(pl.pad / tw) * tw, y0 = pl.pad - Math.ceil(pl.pad / th) * th;
+      const pw = Math.max(1, Math.round(tw)), ph = Math.max(1, Math.round(th));
+      const pat = pw * ph <= PW * PH && typeof DOMMatrix !== 'undefined' ? (() => {
+        // small tiles: resize once, then fill with a pattern anchored at the region's top-left
+        const t = document.createElement('canvas');
+        t.width = pw; t.height = ph;
+        const tg = t.getContext('2d')!;
+        tg.imageSmoothingQuality = 'high';
+        tg.drawImage(img, 0, 0, pw, ph);
+        const pt = g.createPattern(t, 'repeat');
+        pt?.setTransform(new DOMMatrix([tw / pw, 0, 0, th / ph, x0, y0]));
+        return pt;
+      })() : null;
+      if (pat) {
+        g.fillStyle = pat;
+        g.fillRect(0, 0, PW, PH);
+      } else {
+        for (let y = y0; y < PH; y += th) for (let x = x0; x < PW; x += tw) g.drawImage(img, x, y, tw, th);
+      }
+    } else {
+      const s = Math.max(PW / iw, PH / ih), w = iw * s, h = ih * s;
+      g.drawImage(img, (PW - w) / 2, (PH - h) / 2, w, h);
+    }
+  }
+  if (pl.radius <= 0) return work;
+  if (native) {
+    const out = document.createElement('canvas');
+    out.width = pl.w; out.height = pl.h;
+    const og = out.getContext('2d')!;
+    og.filter = `blur(${pl.sigma}px)`;
+    og.drawImage(work, -pl.pad, -pl.pad);
+    return out;
+  }
+  const data = g.getImageData(0, 0, PW, PH);
+  const radius = pl.radius;
+  (Konva.Filters.Blur as unknown as (this: { blurRadius(): number }, d: ImageData, pixelRatio?: number) => void)
+    .call({ blurRadius: () => radius }, data, 1);
+  const out = document.createElement('canvas');
+  out.width = pl.w; out.height = pl.h;
+  out.getContext('2d')!.putImageData(data, -pl.pad, -pl.pad);
+  return out;
+}
