@@ -1,6 +1,6 @@
 // Thin typed wrapper over the Rust commands. The only file that calls invoke().
 import { invoke } from '@tauri-apps/api/core';
-import type { Adjust, Asset, Crop, ExportFormat, FrameRect, Project, Style } from './model';
+import type { Adjust, Asset, Crop, ExportFormat, FrameRect, PhotoFit, Project, Style } from './model';
 import { isTauri } from './platform';
 import * as mock from './mock';
 
@@ -17,6 +17,7 @@ export interface ExportPhoto {
   frame: FrameRect;     // document units
   path: string;         // original file
   crop: Crop;
+  fit: PhotoFit;        // 'cover' | 'contain' (photoPlacement)
   adjust: Adjust;
   style: Style;
 }
@@ -42,6 +43,10 @@ export interface ExportRequest {
   quality: number;      // 1..100, jpeg/webp
   outPath: string;
   layers: ExportLayer[]; // bottom to top; hidden items omitted
+  /** Photo background drawn over `background` before layers (region coords): cover = scale to cover the region; tile = repeat at tileSize doc units. blur = gaussian sigma*2 in doc units. */
+  backgroundImage?: { path: string; mode: 'cover' | 'tile'; blur: number; tileSize: number } | null;
+  /** When true, Rust copies the rendered image to the system clipboard instead of (or in addition to, if outPath is non-empty) writing a file. */
+  toClipboard?: boolean;
 }
 
 export interface ExportResult { path: string; width: number; height: number }

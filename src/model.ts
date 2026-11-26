@@ -11,6 +11,8 @@ export const ARRANGE_WIDTH = 3000;
 export type ItemKind = 'photo' | 'text' | 'shape';
 export type Template = 'auto-rows' | 'grid-auto' | '1x2' | '2x1' | '1x3' | '3x1' | '2x2' | '2x3' | '3x2' | '3x3' | 'big-left' | 'big-top';
 export type FitMode = 'fill' | 'pad';
+/** How a photo sits in its own frame: cover = fills the frame (cropped), contain = whole photo visible (letterboxed). */
+export type PhotoFit = 'cover' | 'contain';
 export type ExportFormat = 'png' | 'jpeg' | 'webp';
 export type AlignOp = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom';
 export type ZOp = 'front' | 'back' | 'forward' | 'backward';
@@ -23,6 +25,7 @@ export interface Asset {
   width: number;       // pixel width AFTER EXIF orientation
   height: number;      // pixel height AFTER EXIF orientation
   missing?: boolean;   // set by load_project when the file cannot be found
+  takenAt?: string;    // ISO date from EXIF DateTimeOriginal when available (set by Rust import_images)
 }
 
 /** Unrotated rectangle in document units; rotation = degrees CLOCKWISE about the rect centre. */
@@ -67,10 +70,13 @@ export interface Item {
   frame: FrameRect;
   style: Style;
   locked: boolean;     // locked items cannot be selected/moved on the canvas (select via the layers list)
+  lockPosition: boolean; // position-only lock: selectable and editable (style/crop/text), but cannot move/resize/rotate
+  groupId: string | null; // layout group created by Arrange (see LayoutGroup); null = free item
   hidden: boolean;     // hidden items are not drawn and not exported
   // photo only
   assetId?: string;
   crop?: Crop;
+  fit?: PhotoFit;      // default 'cover'
   adjust?: Adjust;
   // text only
   text?: TextProps;
@@ -88,7 +94,25 @@ export interface ItemPatch {
   shape?: Partial<ShapeProps>;
   locked?: boolean;
   hidden?: boolean;
+  lockPosition?: boolean;
+  fit?: PhotoFit;
 }
+
+/**
+ * An editable arrangement produced by Arrange. Its settings can be changed live (re-runs the layout over itemIds in
+ * order inside region). Dragging a gutter edits member frames directly (settings stay). Moving/resizing a member by
+ * hand detaches it (removes it from itemIds and clears its groupId). Groups with < 2 members are dissolved.
+ */
+export interface LayoutGroup {
+  id: string;                 // "g1", ...
+  template: Template;
+  gap: number; margin: number; radius: number; fit: FitMode;
+  region: { x: number; y: number; w: number; h: number };   // area the layout fills (frame or computed)
+  itemIds: string[];          // layout order
+}
+
+/** Photo used as the frame background (only drawn/exported inside a frame). */
+export interface BackgroundImage { assetId: string; mode: 'cover' | 'tile'; blur: number; tileSize: number }  // blur & tileSize in doc units
 
 /** Optional export frame ("constrain the canvas"), axis-aligned, document units. */
 export interface CanvasFrame { x: number; y: number; w: number; h: number }
@@ -99,21 +123,24 @@ export interface Project {
     frame: CanvasFrame | null;    // null = unconstrained (default)
     background: string | null;    // '#rrggbb', or null = transparent (PNG/WebP; JPEG flattens onto white)
     padding: number;              // space around content in the export region when unconstrained
+    backgroundImage: BackgroundImage | null;
   };
   arrange: { template: Template; gap: number; margin: number; fit: FitMode; resizeFrame: boolean }; // settings for the Arrange action
   export: { longEdge: number; format: ExportFormat; quality: number };
   assets: Asset[];   // everything in the tray (a photo can be used by several items)
   items: Item[];     // z-order: first = bottom, last = top
+  groups: LayoutGroup[];
 }
 
 export function defaultProject(): Project {
   return {
     version: 3,
-    canvas: { frame: null, background: '#ffffff', padding: 48 },
+    canvas: { frame: null, background: '#ffffff', padding: 48, backgroundImage: null },
     arrange: { template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeFrame: true },
     export: { longEdge: 3000, format: 'jpeg', quality: 92 },
     assets: [],
     items: [],
+    groups: [],
   };
 }
 
@@ -136,8 +163,9 @@ export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> 
       frame: { x: 0, y: 0, w: 0, h: 0, rotation: 0, ...(it.frame ?? {}) },
       style: { ...defaultStyle(), ...(it.style ?? {}), shadow: { ...defaultShadow(), ...(it.style?.shadow ?? {}) } },
       locked: it.locked ?? false, hidden: it.hidden ?? false,
+      lockPosition: it.lockPosition ?? false, groupId: it.groupId ?? null,
     };
-    if (kind === 'photo') { base.assetId = it.assetId; base.crop = { ...defaultCrop(), ...(it.crop ?? {}) }; base.adjust = { ...defaultAdjust(), ...(it.adjust ?? {}) }; }
+    if (kind === 'photo') { base.assetId = it.assetId; base.crop = { ...defaultCrop(), ...(it.crop ?? {}) }; base.fit = it.fit ?? 'cover'; base.adjust = { ...defaultAdjust(), ...(it.adjust ?? {}) }; }
     if (kind === 'text') base.text = { ...defaultText(), ...(it.text ?? {}) };
     if (kind === 'shape') base.shape = { ...defaultShape(), ...(it.shape ?? {}) };
     return base;
@@ -148,11 +176,12 @@ export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> 
   const a = (p.arrange ?? {}) as Partial<Project['arrange']> & { resizeCanvas?: boolean };
   return {
     version: 3,
-    canvas: { frame, background: c.background !== undefined ? c.background : d.canvas.background, padding: c.padding ?? d.canvas.padding },
+    canvas: { frame, background: c.background !== undefined ? c.background : d.canvas.background, padding: c.padding ?? d.canvas.padding, backgroundImage: c.backgroundImage ?? null },
     arrange: { ...d.arrange, ...a, resizeFrame: a.resizeFrame ?? a.resizeCanvas ?? d.arrange.resizeFrame },
     export: { ...d.export, ...(p.export ?? {}) },
     assets: p.assets ?? [],
     items,
+    groups: (p as { groups?: LayoutGroup[] }).groups ?? [],
   };
 }
 
@@ -160,8 +189,10 @@ export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> 
  * Where the WHOLE photo is drawn relative to its frame, in the frame's unrotated coordinate space
  * (same maths in TS preview and Rust export). Caller clips to the frame (with radius).
  */
-export function photoPlacement(frame: { x: number; y: number; w: number; h: number }, imgW: number, imgH: number, crop: Crop) {
-  const s = Math.max(frame.w / imgW, frame.h / imgH) * Math.max(1, crop.zoom);
+export function photoPlacement(frame: { x: number; y: number; w: number; h: number }, imgW: number, imgH: number, crop: Crop, fit: PhotoFit = 'cover') {
+  // cover: scale to cover the frame; contain: scale to fit inside (same offset formula centres/positions the letterbox).
+  const base = fit === 'contain' ? Math.min(frame.w / imgW, frame.h / imgH) : Math.max(frame.w / imgW, frame.h / imgH);
+  const s = base * Math.max(1, crop.zoom);
   const w = imgW * s, h = imgH * s;
   return { x: frame.x - (w - frame.w) * crop.offsetX, y: frame.y - (h - frame.h) * crop.offsetY, w, h };
 }

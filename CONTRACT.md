@@ -315,6 +315,113 @@ User feedback (binding):
   - `import_images` must stay header-only (no full decode) — verify.
   Report before/after timings (ms per 12 MP photo, dev and release).
 
+
+## v4 — Gap features from competitive research (SUPERSEDES earlier text where they conflict)
+
+Source: `result/competitive-research.md` (read §3 and §4). The user approved ALL P1+P2 items plus these modifier decisions:
+- **Alt held during resize = resize from centre** (industry standard). Alt no longer disables snapping.
+- **Hold Space during an active drag/resize/rotate = bypass snapping** (move, resize, gap snapping, frame edit).
+  Space pressed BEFORE pointer-down on empty space keeps panning the view (existing behaviour).
+- Ctrl/Cmd = aspect lock (user's preference) — also accept Shift as aspect lock on resize.
+- Rotation: keep 15° snapping by default, Shift = free (unchanged).
+
+### Model additions (`src/model.ts`, lead — done)
+`PhotoFit = 'cover' | 'contain'` (`Item.fit`, photos; `photoPlacement(..., fit)` uses min-scale for contain, same offset
+formula positions the letterbox); `Item.lockPosition`; `Item.groupId`; `LayoutGroup` + `Project.groups`;
+`Asset.takenAt?` (Rust will fill it later); `canvas.backgroundImage: BackgroundImage | null`; `ItemPatch.fit/lockPosition`;
+`ExportPhoto.fit`; `ExportRequest.backgroundImage?`, `ExportRequest.toClipboard?` (Rust side lands in a later task —
+shell may wire UI now; until Rust supports them, Copy-to-clipboard can fall back to the webview Clipboard API with a
+PNG produced by the mock-style 2D renderer, and backgroundImage is previewed only).
+
+### Store / arrange (core) — new or changed actions
+```ts
+// photos
+swapPhotos(aId: string, bId: string): void;          // swap assetId + adjust between two photo items; frames/styles stay; crops reset to centred (zoom 1)
+sizeFrameToPhoto(id: string): void;                  // keep centre and the frame's long side, set aspect to the photo's; crop reset
+// layout groups (Arrange creates/updates a group; settings live)
+arrange(ids | null, opts?: { template?: Template; order?: 'current' | 'name' | 'date' | 'shuffle' }): string | null;  // returns group id
+     // creates a LayoutGroup {template, gap, margin, radius (applied to members' style.radius), fit, region, itemIds}
+     // order 'name'/'date': sort; running the SAME order again on the same set reverses it (track last order+direction per group)
+setGroup(groupId: string, patch: Partial<Pick<LayoutGroup,'template'|'gap'|'margin'|'radius'|'fit'>>, coalesce?): void  // re-runs layout live
+moveGutter(groupId: string, edge: { axis: 'x' | 'y'; at: number }, delta: number, opts: { onlyNeighbours: boolean }, coalesce?): void
+     // members whose right/bottom edge ≈ at-gap/2 shrink/grow by delta, members whose left/top edge ≈ at+gap/2 move/resize
+     // oppositely; onlyNeighbours (Shift) limits to the two members adjacent at the pointer (shell/canvas passes their ids via edge.ids?)
+     // → signature detail is the core worker's call; document it in store.ts and CONTRACT is updated from your report.
+ungroup(groupId: string): void;                      // keep frames, clear groupIds
+// any setFrames/updateItem(frame) on a group member that is NOT from moveGutter/setGroup detaches it (dissolve group if <2 left)
+// more arrange layouts (one-shot, also create groups except pile):
+pile(ids | null): void;            // scatter around current centre with random rotation ±8°, overlapping ~30%; deterministic with injectable rand
+straighten(ids | null): void;      // rotation → 0
+spreadEvenly(ids | null): void;    // remove overlaps with minimal movement (iterative separation), keep rotation
+pack(ids | null): void;            // shelf/bin pack around the original centre (moves as little as possible), uses arrange.gap
+normalize(ids: string[], dim: 'height' | 'width' | 'area', from: 'first' | 'average'): void;  // keep each centre & aspect
+// frame
+frameSelection(ids: string[]): void;   // frame = selection bounds + padding; a single photo → 0 padding; toggles OFF if the only thing "selected" is the frame (editingFrame with nothing else)
+fitFrameAxis(axis: 'x' | 'y' | 'both'): void;   // fit frame to content on one axis (keeps the other)
+// duplicate repeat
+duplicate(ids) → remembers nothing; NEW duplicateRepeat(): string[]  // repeat the last (Alt-drag or duplicate) offset + rotation delta from the last copy
+recordDuplicateDelta(fromIds: string[], toIds: string[]): void       // canvas calls after an Alt-drag duplicate finishes
+nudgeResize(ids: string[], dw: number, dh: number): void              // Ctrl+arrows (keep top-left)
+```
+Rules: lockPosition items are selectable but setFrames/nudge/align/arrange/pile/... skip them (UI shows them with a
+small pin hint). Tests for every new action incl. reverse-on-repeat ordering, group live re-run, detach-on-manual-edit,
+gutter moves, pile determinism, pack minimal movement (centre preserved), spreadEvenly removes overlaps, normalize.
+
+### Canvas (incl. `src/render.ts` this round)
+- Render: `fit: 'contain'` photos (letterbox: frame area outside the photo shows nothing — transparent; border/radius
+  still on the frame). Lock-position items show no resize/rotate handles, only a selection outline.
+- **Equal-gap snapping** during move and resize: when the moving bounds' gap to a neighbour (same row/column band)
+  equals an existing gap between two other visible items (±threshold), snap to it; also snap to the centre of a gap
+  between two neighbours. Draw gap markers: short magenta bars in each matching gap with the px value label.
+- **Size matching** during resize: snap width/height to an equal width/height of another visible item (show "=" marker).
+- **Distance labels**: with one item selected and Alt held while hovering another item (not dragging), draw red
+  measurement lines + px distances between their bounds (Figma).
+- **Alt = resize from centre** (Transformer `centeredScaling` toggled while Alt is held). **Space during an active
+  drag = no snapping** (any kind). Remove Alt-disables-snapping.
+- **Ctrl/Cmd-drag a photo onto another photo = swap** (`actions.swapPhotos`): dashed highlight of the target, the
+  dragged photo returns to its own frame on drop.
+- **Alt-drag = duplicate** (copy follows the pointer, original stays; on drop `actions.recordDuplicateDelta`).
+  **Alt+click without movement = select next item underneath** (cycles through items under the pointer).
+- **Right-click on canvas** = small DOM context menu: "Select layer ›" listing every item under the pointer (top →
+  bottom, locked ones included, marked), plus Duplicate, Delete, Bring to front, Send to back, Lock position.
+- **Double-click the rotation anchor** = reset rotation to 0. **Double-click a frame corner anchor** (frame edit
+  mode) = `fitFrameAxis('both')`, side anchor = that axis.
+- **Group gutters**: when a selected item (or hover) belongs to a LayoutGroup, show thin draggable gutter handles in
+  the gaps between members; drag → `moveGutter(..., true)` (Shift = only neighbours); cursor col/row-resize.
+- **Crop mode upgrade**: show the full photo ghosted at 35% opacity outside the frame, handles hidden while dragging,
+  Enter or click outside applies, aspect presets come from the shell (canvas exposes nothing new for presets).
+- View API additions: `fitSelection()`, `zoomTo100()` (exists), `fitAll()` (= fitView), `isContentOffscreen(): boolean`
+  and an event/callback so the shell can show a "Recenter" button; `setHoverHighlight(id | null)` (layers-panel hover
+  outline).
+
+### Shell
+- Inspector:
+  - Photo: Fit (Cover / Contain), "Size frame to photo", crop aspect presets (Free, 1:1, 4:5, 3:2, 4:3, 16:9,
+    Circle = 1:1 + radius 50%) applied to the frame keeping centre + area.
+  - Position: "Lock position" checkbox (next to Lock).
+  - Group section (when the selection is in a LayoutGroup): template select, gap, margin, corner radius, fill/pad —
+    all live via `setGroup` (coalesced); "Ungroup"; order buttons By name / By date / Shuffle (re-run arrange with
+    that order; repeat reverses).
+  - Multi-select: "Same height / width / size" (normalize, from first / average toggle), Pile, Straighten, Spread
+    evenly, Pack.
+  - Canvas/frame: print presets with physical size + orientation flip (wallet 2.5×3.5, 4×6, 5×7, 8×10, 11×14,
+    12×12, 16×20, 20×30, 24×36 in; A6–A0; Letter, Legal, Tabloid; panorama 2:1, 3:1, 4:1; social 1:1, 4:5, 9:16,
+    1.91:1) → setFrameAspect (+ sets export size spec to "<long side in>in@300" for print presets).
+  - Frame background photo: pick from tray (select), mode cover/tile, blur, tile size; remove.
+  - Export: size field accepting `3000` (long edge px), `2x` (region doc size × 2), `4000w`, `3000h`, `10in@300`,
+    `25cm@300` → resolved to longEdge with live "→ W×H px (X×Y in @ppi)"; buttons Export… (Ctrl+E), Export selection
+    (Ctrl+Shift+E: region = selection bounds, frame ignored), Copy as PNG (Ctrl+Shift+C).
+- Toolbar Arrange ▾ adds: Pack, Pile, Straighten, Spread evenly, Order by name/date/shuffle.
+- Keyboard: Shift+H / Shift+V flip selection, Shift+1 fit all, Shift+2 fit selection, Shift+0 100%, Ctrl+Alt+G frame
+  selection, Ctrl+D (after an Alt-drag duplicate → duplicateRepeat), Ctrl+arrows nudge-resize 10 (Shift 50),
+  Enter in crop mode applies. Keep the old Ctrl+0 / Ctrl+1 as aliases.
+- "Recenter" button floating at the canvas bottom when content is off-screen.
+- Layers panel: hovering a row → `canvas.setHoverHighlight(id)`; group members shown indented under "Group (N)"
+  header row with Ungroup; lock-position toggle.
+- Crash recovery (frontend part): every 5 s when dirty, write the project to localStorage key `tych:autosave`
+  (browser) / call `api.autosave(project)` when Rust supports it (feature-detect: catch "unknown command" and fall back
+  to localStorage); on startup, if an autosave newer than the last save exists, offer "Recover unsaved work?".
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),
