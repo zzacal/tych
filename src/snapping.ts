@@ -11,7 +11,8 @@ export type Guide =
   | { kind: 'line'; x1: number; y1: number; x2: number; y2: number }                     // alignment guide (edge/centre)
   | { kind: 'gap'; x1: number; y1: number; x2: number; y2: number; label: string }       // a matched/centred gap, drawn as a bar with px label
   | { kind: 'size'; x1: number; y1: number; x2: number; y2: number; label: string }      // equal width/height marker
-  | { kind: 'measure'; x1: number; y1: number; x2: number; y2: number; label: string };  // Alt-hover distance
+  | { kind: 'measure'; x1: number; y1: number; x2: number; y2: number; label: string }   // Alt-hover distance
+  | { kind: 'distance'; x1: number; y1: number; x2: number; y2: number; label: string }; // live spacing to a neighbour / frame edge
 /** others = visible, non-moving items' rotatedBounds (caller filters to viewport). */
 export interface SnapTargets { others: Box[]; frame?: Box | null }
 
@@ -369,4 +370,84 @@ export function measure(a: Box, b: Box): Guide[] {
   const sepY = bottom(a) <= b.y || bottom(b) <= a.y;
   out.push(...axis(a, b, sepY), ...axis(tr(a), tr(b), sepX).map(trGuide));
   return out;
+}
+
+// ---------------------------------------------------------------- live spacing
+/** Distance guides on the left/right side of m (X-oriented). */
+function spacingAxis(m: Box, others: Box[], frame: Box | null): Guide[] {
+  const out: Guide[] = [];
+  const band = bandOf(m, others);
+  const add = (x1: number, x2: number, y: number) => {
+    if (x2 - x1 > EPS) out.push({ kind: 'distance', x1, y1: y, x2, y2: y, label: label(x2 - x1) });
+  };
+  // same y as gapBar so a matched gap bar coincides exactly with its distance line
+  const midY = (o: Box) => (Math.max(m.y, o.y) + Math.min(bottom(m), bottom(o))) / 2;
+  const inside = !!frame && m.x >= frame.x - EPS && right(m) <= right(frame) + EPS && m.y >= frame.y - EPS && bottom(m) <= bottom(frame) + EPS;
+  const l = nearestLeft(m, band), r = nearestRight(m, band);
+  // frame edge (when the box is inside the frame) competes with the band neighbour: nearest wins
+  if (l && !(inside && frame!.x > right(l) + EPS)) add(right(l), m.x, midY(l));
+  else if (inside) add(frame!.x, m.x, m.y + m.h / 2);
+  if (r && !(inside && right(frame!) < r.x - EPS)) add(right(m), r.x, midY(r));
+  else if (inside) add(right(m), right(frame!), m.y + m.h / 2);
+  return out;
+}
+
+/**
+ * Always-on spacing for a moving / resizing box: per side, a 'distance' guide (integer px label) to the nearest
+ * visible neighbour sharing the box's band (left/right: overlapping its rows, top/bottom: its columns). With no
+ * neighbour on a side, or a nearer frame edge, the frame edge on that side is used — only while the box lies inside
+ * the frame. Neighbours overlapping the box on the axis (not entirely on that side) and zero distances give no line.
+ */
+export function spacing(moving: Box, t: SnapTargets): Guide[] {
+  const frame = t.frame ?? null;
+  return [
+    ...spacingAxis(moving, t.others, frame),
+    ...spacingAxis(tr(moving), t.others.map(tr), frame ? tr(frame) : null).map(trGuide),
+  ];
+}
+
+// ---------------------------------------------------------------- whole-pixel rounding
+const near = (a: number, b: number) => Math.abs(a - b) <= 1e-6;
+/** Math.round without float-noise flips (x.4999999999 → x.5 first). */
+const rnd = (v: number) => Math.round(Math.round(v * 1e6) / 1e6);
+/** Round one axis [lo, lo+size]; `s` = forced integer size (ratio lock), placed by whichever start edge stayed. */
+function roundAxis(lo: number, size: number, lo0: number, size0: number, s?: number): [number, number] {
+  if (s === undefined) {
+    if (near(size, size0)) return [rnd(lo), Math.max(1, rnd(size))]; // translated only: keep the size
+    const a = rnd(lo), b = rnd(lo + size);
+    return [a, Math.max(1, b - a)];
+  }
+  if (near(lo, lo0)) return [rnd(lo), s];
+  if (near(lo + size, lo0 + size0)) return [rnd(lo + size) - s, s];
+  return [rnd(lo + size / 2 - s / 2), s];
+}
+
+/**
+ * Whole-pixel version of a resized box (`raw`) given the gesture's start box. Free resize: every edge is rounded on
+ * its own, so integer (snapped or fixed) edges stay exactly where they are. keepRatio: one dimension is rounded and
+ * the other derived from the start ratio then rounded (whichever pair is closer to `raw`; ties → the larger one),
+ * then placed against the edge that did not move (or the centre). w/h ≥ 1.
+ */
+export function roundResize(raw: Box, start: Box, keepRatio: boolean): Box {
+  if (!keepRatio || !(start.w > 0 && start.h > 0)) {
+    const [x, w] = roundAxis(raw.x, raw.w, start.x, start.w);
+    const [y, h] = roundAxis(raw.y, raw.h, start.y, start.h);
+    return { x, y, w, h };
+  }
+  const r = start.w / start.h;
+  const wa = Math.max(1, rnd(raw.w)), a = { w: wa, h: Math.max(1, rnd(wa / r)) };
+  const hb = Math.max(1, rnd(raw.h)), b = { w: Math.max(1, rnd(hb * r)), h: hb };
+  const err = (c: { w: number; h: number }) => Math.abs(c.w - raw.w) + Math.abs(c.h - raw.h);
+  const ea = err(a), eb = err(b);
+  const c = ea < eb - 1e-9 ? a : eb < ea - 1e-9 ? b : raw.w >= raw.h ? a : b;
+  const [x] = roundAxis(raw.x, raw.w, start.x, start.w, c.w);
+  const [y] = roundAxis(raw.y, raw.h, start.y, start.h, c.h);
+  return { x, y, w: c.w, h: c.h };
+}
+
+/** Rotation in degrees: exact 15° snaps are kept, anything else is rounded to 0.1°. */
+export function roundRotation(deg: number): number {
+  const s = Math.round(deg / 15) * 15;
+  if (Math.abs(deg - s) <= 1e-6) return s;
+  return Math.round(deg * 10) / 10;
 }

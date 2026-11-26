@@ -1,5 +1,6 @@
 // Dev-only harness for src/canvas.ts (v4: snapping engine, groups/gutters, swap, duplicate, contain, crop ghost). Open /dev/canvas-harness.html on the Vite dev server.
 // Uses the real store + render; images are generated on a 2D canvas, asset dims are fake (10x preview).
+import Konva from 'konva';
 import { createCanvas } from '../src/canvas';
 import * as store from '../src/store';
 import { actions, getAsset, getItem, getProject, getUI, subscribe } from '../src/store';
@@ -83,4 +84,7 @@ const n = +(params.get('n') ?? 4);
 if (n > 0) addPhotos(n);
 actions.select([]);
 
-(window as unknown as { __h: unknown }).__h = { actions, store, getProject, getUI, getItem, getAsset, canvas, requests, images, addPhotos, container };
+(window as unknown as { __h: unknown }).__h = { actions, store, getProject, getUI, getItem, getAsset, canvas, requests, images, addPhotos, container, Konva,
+  /** Live guide overlay: [name, label text] of every guide label currently drawn (snap gaps, distances, dims). */
+  guideLabels: () => Konva.stages[0].find((n: Konva.Node) => /^guide-.*(label|dims)$/.test(n.name())).map(n => [n.name(), (n as Konva.Group).findOne<Konva.Text>('Text')?.text() ?? '']),
+};

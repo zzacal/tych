@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { snapMove, snapResize, measure, type Box, type Guide } from './snapping';
+import { snapMove, snapResize, measure, spacing, roundResize, roundRotation, type Box, type Guide } from './snapping';
 
 const B = (x: number, y: number, w: number, h: number): Box => ({ x, y, w, h });
 const kinds = (gs: Guide[], k: Guide['kind']) => gs.filter(g => g.kind === k);
@@ -289,5 +289,96 @@ describe('performance', () => {
     for (let i = 0; i < n; i++) snapMove({ ...moving, x: moving.x + i * 0.3 }, { others, frame: B(0, 0, 2600, 1200) }, 6);
     const avg = (performance.now() - t0) / n;
     expect(avg).toBeLessThan(2);
+  });
+});
+
+describe('spacing — always-on distances', () => {
+  const D = (x1: number, y1: number, x2: number, y2: number, label: string): Guide => ({ kind: 'distance', x1, y1, x2, y2, label });
+
+  it('measures to the nearest band neighbour on each side', () => {
+    const m = B(200, 200, 100, 100);
+    const others = [B(50, 220, 100, 50), B(0, 200, 30, 100), B(340, 150, 60, 100), B(500, 200, 50, 50), B(220, 40, 50, 100), B(210, 360, 30, 30)];
+    const gs = spacing(m, { others });
+    expect(gs).toHaveLength(4);
+    expect(gs).toContainEqual(D(150, 245, 200, 245, '50'));   // left: nearest of x=150 and x=30
+    expect(gs).toContainEqual(D(300, 225, 340, 225, '40'));   // right: shared y range 200..250
+    expect(gs).toContainEqual(D(245, 140, 245, 200, '60'));   // top
+    expect(gs).toContainEqual(D(225, 300, 225, 360, '60'));   // bottom
+  });
+
+  it('ignores boxes outside the band and overlapping / touching ones', () => {
+    const m = B(100, 100, 100, 100);
+    // above-left diagonal (no band), overlapping on x, touching on the right
+    const gs = spacing(m, { others: [B(0, 0, 50, 50), B(150, 120, 100, 30), B(200, 0, 50, 90)] });
+    expect(gs).toEqual([]);
+    // only a strictly-overlapping band box on the right → no right line
+    expect(spacing(m, { others: [B(180, 150, 100, 20)] }).filter(g => g.y1 === g.y2)).toEqual([]);
+  });
+
+  it('falls back to the frame edges when inside the frame', () => {
+    const frame = B(0, 0, 1000, 800);
+    const gs = spacing(B(100, 200, 300, 100), { others: [], frame });
+    expect(gs).toEqual([
+      D(0, 250, 100, 250, '100'), D(400, 250, 1000, 250, '600'),
+      D(250, 0, 250, 200, '200'), D(250, 300, 250, 800, '500'),
+    ]);
+  });
+
+  it('frame edge competes with neighbours: nearest wins', () => {
+    const frame = B(100, 0, 1000, 800);
+    const gs = spacing(B(300, 300, 100, 100), { others: [B(0, 300, 50, 100), B(500, 300, 50, 100)], frame });
+    expect(gs).toContainEqual(D(100, 350, 300, 350, '200'));  // frame left (100) nearer than the box at 0..50 (outside)
+    expect(gs).toContainEqual(D(400, 350, 500, 350, '100'));  // neighbour nearer than frame right
+  });
+
+  it('no frame lines when the box is not inside the frame', () => {
+    expect(spacing(B(-50, 100, 100, 100), { others: [], frame: B(0, 0, 500, 500) })).toEqual([]);
+  });
+
+  it('labels are rounded integers', () => {
+    const gs = spacing(B(100.4, 0, 50, 50), { others: [B(0, 0, 49.7, 50)] });
+    expect(gs).toEqual([D(49.7, 25, 100.4, 25, '51')]);
+  });
+
+  it('a matched gap bar coincides with the distance line', () => {
+    const others = [B(0, 0, 100, 100), B(120, 0, 100, 100)];
+    const r = snapMove(B(241, 0, 100, 100), { others }, 5);
+    const f = B(241 + r.dx, 0, 100, 100);
+    const gap = kinds(r.guides, 'gap').find(g => g.x1 === 220)!;
+    const d = spacing(f, { others }).find(g => g.x1 === 220)!;
+    expect({ ...d, kind: 'gap' }).toEqual(gap);
+  });
+});
+
+describe('roundResize / roundRotation — whole pixels', () => {
+  it('free resize rounds each edge, keeping integer edges exact', () => {
+    expect(roundResize(B(10, 20, 100.6, 49.3), B(10, 20, 80, 40), false)).toEqual(B(10, 20, 101, 49));
+    expect(roundResize(B(9.6, 20, 100.4, 40), B(30, 20, 80, 40), false)).toEqual(B(10, 20, 100, 40)); // right fixed at 110
+  });
+  it('pure translation keeps the size', () => {
+    expect(roundResize(B(10.5, 3.2, 80, 40), B(0, 0, 80, 40), false)).toEqual(B(11, 3, 80, 40));
+  });
+  it('ratio lock: rounds one dimension and derives the other from the start ratio', () => {
+    const r = roundResize(B(0, 0, 150.4, 112.8), B(0, 0, 400, 300), true);
+    expect(r).toEqual(B(0, 0, 150, 113)); // 150 / (4/3) = 112.5 → 113
+    expect(Number.isInteger(r.w) && Number.isInteger(r.h)).toBe(true);
+  });
+  it('ratio lock keeps a snapped (integer) dimension and the fixed edge', () => {
+    // dragging the top-left corner: bottom-right (400, 300) fixed; width snapped to 200
+    const r = roundResize(B(200, 150, 200, 150), B(0, 0, 400, 300), true);
+    expect(r).toEqual(B(200, 150, 200, 150));
+    const r2 = roundResize(B(203.3, 152.475, 196.7, 147.525), B(0, 0, 400, 300), true);
+    expect(r2.x + r2.w).toBe(400); expect(r2.y + r2.h).toBe(300);
+    expect(Math.abs(r2.w / r2.h - 4 / 3)).toBeLessThan(0.01);
+  });
+  it('ratio lock centred: stays about the centre', () => {
+    const r = roundResize(B(50.2, 37.65, 299.6, 224.7), B(0, 0, 400, 300), true);
+    expect(r.w).toBe(300); expect(r.h).toBe(225);
+    expect(r.x).toBe(50); expect(r.y).toBe(38);
+  });
+  it('rotation: 15° snaps exact, else 0.1°', () => {
+    expect(roundRotation(45)).toBe(45);
+    expect(roundRotation(12.3456)).toBe(12.3);
+    expect(roundRotation(359.96)).toBe(360);
   });
 });

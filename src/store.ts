@@ -34,8 +34,15 @@
 //   and rotation). duplicateRepeat() duplicates the current selection (or the last copies when nothing is selected)
 //   with that delta, copies directly above their originals, and selects them. Falls back to +60,+60.
 // - frameSelection(ids): ids = [] while editingFrame → removes the frame and leaves frame editing (toggle off).
+// - Integer geometry: every stored item frame has integer x/y/w/h and rotation rounded to 0.1°; canvas.frame,
+//   group regions, arrange/group gap & margin are integers. Layout actions round EDGES (see arrange.ts) so gaps stay
+//   exact; setFrames/updateItem/setFrame/setCanvas/loadProject round their input, and commit() rounds any item frame
+//   that is still fractional (defensive). Content-fitting frames (frameToContent/frameSelection/fitFrameAxis) use
+//   floor(left/top) and ceil(right/bottom) of the (possibly fractional, rotated) bounds so content is never clipped.
+//   distribute: integer gaps; when the free space does not divide evenly the remainder goes to the FIRST gaps
+//   (left→right / top→bottom), each 1 unit larger. moveGutter rounds the delta to whole units (a sub-unit delta → 0).
 import {
-  arrangeFrames, defaultPhotoFrame, gutterMove, packFrames, pileFrames, spreadFrames,
+  arrangeFrames, defaultPhotoFrame, gutterMove, intFrame, packFrames, pileFrames, ri, roundRotation, spreadFrames,
 } from './arrange';
 import {
   ARRANGE_WIDTH, contentBounds, defaultAdjust, defaultCrop, defaultProject, defaultShape, defaultStyle, defaultText, normalizeProject,
@@ -183,6 +190,7 @@ function commit(mutate: (p: Project) => boolean | void, coalesceKey?: string, ui
   const before = project;
   const next = structuredClone(project) as Project;
   if (mutate(next) === false) return false;
+  roundGeometry(next);
   if (!layout) detachChanged(before, next);
   cleanGroups(next);
   const t = now();
@@ -199,6 +207,22 @@ function commit(mutate: (p: Project) => boolean | void, coalesceKey?: string, ui
   sanitizeUI();
   emit();
   return true;
+}
+
+const isIntFrame = (f: FrameRect) =>
+  Number.isInteger(f.x) && Number.isInteger(f.y) && Number.isInteger(f.w) && Number.isInteger(f.h) && f.rotation === roundRotation(f.rotation);
+/** Integer geometry invariant (defensive): round every item frame / the canvas frame that is still fractional. */
+function roundGeometry(p: Project): void {
+  for (const it of p.items) if (!isIntFrame(it.frame)) it.frame = intFrame(it.frame);
+  const f = p.canvas.frame;
+  if (f && ![f.x, f.y, f.w, f.h].every(Number.isInteger)) p.canvas.frame = intRect(f);
+}
+const intRect = (f: CanvasFrame): CanvasFrame => ({ x: ri(f.x), y: ri(f.y), w: ri(f.w), h: ri(f.h) });
+/** Integer rect enclosing fractional edges (floor left/top, ceil right/bottom, 1e-6 tolerance). */
+function enclosing(x0: number, y0: number, x1: number, y1: number): CanvasFrame {
+  const fl = (v: number) => Math.floor(v + 1e-6) + 0, ce = (v: number) => Math.ceil(v - 1e-6) + 0;
+  const x = fl(x0), y = fl(y0);
+  return { x, y, w: ce(x1) - x, h: ce(y1) - y };
 }
 
 /** Flattened key paths of a (nested) patch object, e.g. ['frame.x', 'style.shadow.blur']. */
@@ -239,11 +263,12 @@ const fitPadding = (p: Project, items: Item[]) => (items.length === 1 && items[0
 function contentRegion(p: Project, single0 = false): CanvasFrame | null {
   const b = contentBounds(p.items);
   if (!b) return null;
-  const pad = single0 ? fitPadding(p, p.items.filter((it) => !it.hidden && it.frame.w > 0 && it.frame.h > 0)) : p.canvas.padding;
-  return { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad };
+  const pad = ri(single0 ? fitPadding(p, p.items.filter((it) => !it.hidden && it.frame.w > 0 && it.frame.h > 0)) : p.canvas.padding);
+  return enclosing(b.x - pad, b.y - pad, b.x + b.w + pad, b.y + b.h + pad);
 }
+/** Integer x/y/w/h, w/h >= MIN_SIZE. */
 const clampCanvasFrame = (f: CanvasFrame): CanvasFrame =>
-  ({ x: f.x, y: f.y, w: Math.max(MIN_SIZE, f.w), h: Math.max(MIN_SIZE, f.h) });
+  ({ x: ri(f.x), y: ri(f.y), w: Math.max(MIN_SIZE, ri(f.w)), h: Math.max(MIN_SIZE, ri(f.h)) });
 const assetAspect = (p: Project, assetId: string | undefined) => {
   const a = p.assets.find((x) => x.id === assetId);
   return a && a.width > 0 && a.height > 0 ? a.width / a.height : 4 / 3;
@@ -251,7 +276,8 @@ const assetAspect = (p: Project, assetId: string | undefined) => {
 const isFree = (it: Item) => !it.locked && !it.hidden;
 /** Eligible for geometry actions: visible, unlocked and not position-locked. */
 const canMove = (it: Item) => isFree(it) && !it.lockPosition;
-const clampFrame = (f: FrameRect): FrameRect => ({ ...f, w: Math.max(MIN_SIZE, f.w), h: Math.max(MIN_SIZE, f.h) });
+/** Integer x/y/w/h (rotation to 0.1°), w/h >= MIN_SIZE. */
+const clampFrame = (f: FrameRect): FrameRect => { const r = intFrame(f); return { ...r, w: Math.max(MIN_SIZE, r.w), h: Math.max(MIN_SIZE, r.h) }; };
 const selectOnly = (ids: string[]) => (): Partial<UIState> => ({ selection: [...ids], cropItem: null, editingText: null });
 const findItem = (p: Project, id: string) => p.items.find((x) => x.id === id);
 
@@ -263,7 +289,7 @@ function photoItem(assetId: string, frame: FrameRect): Item {
 }
 function centredFrame(p: Project, w: number, h: number, at?: { x: number; y: number }): FrameRect {
   const { x: cx, y: cy } = at ?? defaultCenter(p);
-  return { x: cx - w / 2, y: cy - h / 2, w, h, rotation: 0 };
+  return intFrame({ x: cx - w / 2, y: cy - h / 2, w, h, rotation: 0 });
 }
 
 /** Items with the given ids in current z-order (bottom → top), filtered. */
@@ -301,19 +327,20 @@ type LayoutTarget = { frame: true } | { frame: false; x: number; y: number; w: n
 function layoutInto(p: Project, items: Item[], s: LayoutSettings, target: LayoutTarget): { placed: number; region: LayoutGroup['region'] } {
   const aspects = items.map((it) => assetAspect(p, it.assetId));
   const f = p.canvas.frame;
-  const opts = { template: s.template, gap: s.gap, margin: s.margin, fit: s.fit };
+  const opts = { template: s.template, gap: ri(s.gap), margin: ri(s.margin), fit: s.fit };
   const write = (frames: FrameRect[], placed: number) => {
-    for (let i = 0; i < placed; i++) if (!items[i].lockPosition) items[i].frame = frames[i];
+    for (let i = 0; i < placed; i++) if (!items[i].lockPosition) items[i].frame = intFrame(frames[i]);
   };
   if (target.frame && f) {
     const resizeFrame = p.arrange.resizeFrame;
-    const res = arrangeFrames(aspects, { x: f.x, y: f.y, width: f.w, height: f.h }, { ...opts, resizeFrame });
+    const fi = clampCanvasFrame(f);
+    const res = arrangeFrames(aspects, { x: fi.x, y: fi.y, width: fi.w, height: fi.h }, { ...opts, resizeFrame });
     write(res.frames, res.placed);
-    if (resizeFrame) p.canvas.frame = clampCanvasFrame({ ...f, h: res.height });
+    p.canvas.frame = clampCanvasFrame({ ...fi, h: resizeFrame ? res.height : fi.h });
     const nf = p.canvas.frame!;
     return { placed: res.placed, region: { x: nf.x, y: nf.y, w: nf.w, h: nf.h } };
   }
-  const t = target.frame ? { x: 0, y: 0, w: ARRANGE_WIDTH } : target;
+  const t = target.frame ? { x: 0, y: 0, w: ARRANGE_WIDTH } : { x: ri(target.x), y: ri(target.y), w: ri(target.w) };
   const res = arrangeFrames(aspects, { x: t.x, y: t.y, width: t.w, height: EMPTY_RECT.h }, { ...opts, resizeFrame: true });
   write(res.frames, res.placed);
   return { placed: res.placed, region: { x: t.x, y: t.y, w: t.w, h: res.height } };
@@ -398,7 +425,7 @@ function cloneWith(src: Item, dx: number, dy: number, drot = 0): Item {
   const c = structuredClone(src) as Item;
   c.id = newItemId();
   c.groupId = null;
-  c.frame = { ...c.frame, x: c.frame.x + dx, y: c.frame.y + dy, rotation: c.frame.rotation + drot };
+  c.frame = intFrame({ ...c.frame, x: c.frame.x + dx, y: c.frame.y + dy, rotation: c.frame.rotation + drot });
   return c;
 }
 
@@ -419,7 +446,8 @@ function duplicateWith(ids: string[], dx: number, dy: number, drot: number): str
 }
 
 /** Apply new frames (by id) to movable items in one undoable step; no-op when nothing changes. */
-function applyFrames(frames: Map<string, FrameRect>, coalesce?: string): void {
+function applyFrames(raw: Map<string, FrameRect>, coalesce?: string): void {
+  const frames = new Map([...raw].map(([id, f]) => [id, intFrame(f)] as const));
   const changed = [...frames].filter(([id, f]) => { const it = getItem(id); return !!it && canMove(it as Item) && !sameFrame(it.frame, f); });
   if (!changed.length) return;
   commit((p) => { for (const [id, f] of changed) findItem(p, id)!.frame = { ...f }; }, coalesce);
@@ -503,8 +531,8 @@ export const actions = {
     commit((p) => {
       const t = findItem(p, id)!;
       const a = assetAspect(p, t.assetId), f = t.frame, L = Math.max(f.w, f.h);
-      const w = a >= 1 ? L : L * a, h = a >= 1 ? L / a : L;
-      t.frame = clampFrame({ ...f, x: f.x + f.w / 2 - w / 2, y: f.y + f.h / 2 - h / 2, w, h });
+      const w = a >= 1 ? L : ri(L * a), h = a >= 1 ? ri(L / a) : L;
+      t.frame = clampFrame({ ...f, x: ri(f.x + f.w / 2 - w / 2), y: ri(f.y + f.h / 2 - h / 2), w, h });
       t.crop = defaultCrop();
     });
   },
@@ -598,7 +626,7 @@ export const actions = {
     if (!a || !b) return;
     const ca = { x: a.frame.x + a.frame.w / 2, y: a.frame.y + a.frame.h / 2 };
     const cb = { x: b.frame.x + b.frame.w / 2, y: b.frame.y + b.frame.h / 2 };
-    lastDup = { ids: toIds.filter((id) => getItem(id)), dx: cb.x - ca.x, dy: cb.y - ca.y, drot: b.frame.rotation - a.frame.rotation };
+    lastDup = { ids: toIds.filter((id) => getItem(id)), dx: ri(cb.x - ca.x), dy: ri(cb.y - ca.y), drot: roundRotation(b.frame.rotation - a.frame.rotation) };
   },
 
   /** Ctrl+D: duplicate the selection (or the last copies) with the remembered offset + rotation delta. */
@@ -682,14 +710,16 @@ export const actions = {
     }).sort((a, b) => (a.start + a.size / 2) - (b.start + b.size / 2));
     const first = entries[0], last = entries[entries.length - 1];
     const span = last.start + last.size - first.start;
-    const gap = (span - entries.reduce((s, e) => s + e.size, 0)) / (entries.length - 1);
+    // integer gaps: base = floor(free / (n-1)); the remainder goes to the FIRST gaps (each 1 unit larger)
+    const n1 = entries.length - 1, free = span - entries.reduce((s, e) => s + e.size, 0);
+    const base = Math.floor(free / n1 + 1e-9), rem = ri(free - base * n1);
     const frames = new Map<string, FrameRect>();
     let pos = first.start;
-    for (const e of entries) {
-      const d = pos - e.start;
-      if (Math.abs(d) >= 1e-9) frames.set(e.it.id, h ? { ...e.it.frame, x: e.it.frame.x + d } : { ...e.it.frame, y: e.it.frame.y + d });
-      pos += e.size + gap;
-    }
+    entries.forEach((e, k) => {
+      const d = k === n1 ? 0 : ri(pos - e.start);   // integer shifts keep integer frames integer; the last end is fixed
+      if (d) frames.set(e.it.id, h ? { ...e.it.frame, x: e.it.frame.x + d } : { ...e.it.frame, y: e.it.frame.y + d });
+      pos += e.size + base + (k < rem ? 1 : 0);
+    });
     applyFrames(frames);
   },
 
@@ -701,7 +731,7 @@ export const actions = {
     commit((p) => {
       const i = p.items.findIndex((x) => x.id === id);
       const [it] = p.items.splice(i, 1);
-      it.frame = { x: f.x, y: f.y, w: f.w, h: f.h, rotation: 0 };
+      it.frame = clampFrame({ x: f.x, y: f.y, w: f.w, h: f.h, rotation: 0 });
       p.items.unshift(it);
     });
   },
@@ -762,6 +792,7 @@ export const actions = {
     commit((p) => {
       const g = p.groups.find((x) => x.id === groupId)!;
       Object.assign(g, patch);
+      g.gap = ri(g.gap); g.margin = ri(g.margin);
       const items = g.itemIds.map((id) => findItem(p, id)!);
       const { placed, region } = layoutInto(p, items, g, groupTarget(p, g));
       g.region = region;
@@ -780,7 +811,7 @@ export const actions = {
     const res = gutterMove(members.map((it) => it.frame), edge.axis, edge.at, g.gap, delta, { only });
     if (!res.applied) return 0;
     commit((p) => {
-      res.frames.forEach((f, i) => { findItem(p, members[i].id)!.frame = { ...f }; });
+      res.frames.forEach((f, i) => { findItem(p, members[i].id)!.frame = intFrame(f); });
     }, coalesceKey('moveGutter', [groupId], [edge.axis], coalesce), undefined, true);
     return res.applied;
   },
@@ -837,8 +868,8 @@ export const actions = {
       const f = it.frame, v = val(f);
       if (!(v > 0)) continue;
       const k = dim === 'area' ? Math.sqrt(ref / v) : ref / v;
-      const w = f.w * k, h = f.h * k;
-      frames.set(it.id, { ...f, x: f.x + f.w / 2 - w / 2, y: f.y + f.h / 2 - h / 2, w, h });
+      const w = Math.max(1, ri(f.w * k)), h = Math.max(1, ri(f.h * k));
+      frames.set(it.id, { ...f, x: ri(f.x + f.w / 2 - w / 2), y: ri(f.y + f.h / 2 - h / 2), w, h });
     }
     applyFrames(frames);
   },
@@ -876,8 +907,8 @@ export const actions = {
       commit((p) => { p.canvas.frame = null; }, undefined, () => ({ editingFrame: false }));
       return;
     }
-    const b = unionBounds(items), pad = fitPadding(project, items);
-    actions.setFrame({ x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad });
+    const b = unionBounds(items), pad = ri(fitPadding(project, items));
+    actions.setFrame(enclosing(b.x - pad, b.y - pad, b.x + b.w + pad, b.y + b.h + pad));
   },
 
   /** Fit the frame to content (+padding; single photo → 0) on one axis, keeping the other. No-op without a frame. */
@@ -895,13 +926,17 @@ export const actions = {
     if (!(Number.isFinite(ratio) && ratio > 0)) return;
     const start = project.canvas.frame ?? contentRegion(project) ?? EMPTY_RECT;
     const area = start.w * start.h;
-    const w = Math.sqrt(area * ratio), h = Math.sqrt(area / ratio);
+    const w = ri(Math.sqrt(area * ratio)), h = ri(Math.sqrt(area / ratio));
     const cx = start.x + start.w / 2, cy = start.y + start.h / 2;
-    actions.setFrame({ x: cx - w / 2, y: cy - h / 2, w, h });
+    actions.setFrame({ x: ri(cx - w / 2), y: ri(cy - h / 2), w, h });
   },
 
+  /** gap/margin are rounded to integers. */
   setArrange(patch: Partial<Project['arrange']>): void {
-    project = { ...project, arrange: { ...project.arrange, ...patch } };
+    const q = { ...patch };
+    if (q.gap !== undefined) q.gap = ri(q.gap);
+    if (q.margin !== undefined) q.margin = ri(q.margin);
+    project = { ...project, arrange: { ...project.arrange, ...q } };
     emit();
   },
 
@@ -972,17 +1007,24 @@ export const actions = {
     const a = p.arrange;
     p.arrange = {
       template: TEMPLATES.includes(a.template) ? a.template : d.arrange.template,
-      gap: Number.isFinite(a.gap) ? a.gap : d.arrange.gap,
-      margin: Number.isFinite(a.margin) ? a.margin : d.arrange.margin,
+      gap: Number.isFinite(a.gap) ? ri(a.gap) : d.arrange.gap,
+      margin: Number.isFinite(a.margin) ? ri(a.margin) : d.arrange.margin,
       fit: a.fit === 'pad' ? 'pad' : 'fill',
       resizeFrame: typeof a.resizeFrame === 'boolean' ? a.resizeFrame : d.arrange.resizeFrame,
     };
     const f = p.canvas.frame;
     p.canvas.frame = f && typeof f === 'object' && [f.x, f.y, f.w, f.h].every(Number.isFinite) && f.w > 0 && f.h > 0
-      ? { x: f.x, y: f.y, w: f.w, h: f.h } : null;
+      ? clampCanvasFrame(f) : null;
     if (!(Number.isFinite(p.canvas.padding) && p.canvas.padding >= 0)) p.canvas.padding = d.canvas.padding;
     if (p.canvas.background !== null && typeof p.canvas.background !== 'string') p.canvas.background = d.canvas.background;
     p.groups = (Array.isArray(p.groups) ? p.groups : []).filter((g) => g && typeof g.id === 'string' && Array.isArray(g.itemIds));
+    // integer geometry: legacy fractional frames / group settings are rounded (members stay members)
+    for (const g of p.groups) {
+      if (Number.isFinite(g.gap)) g.gap = ri(g.gap);
+      if (Number.isFinite(g.margin)) g.margin = ri(g.margin);
+      if (g.region && [g.region.x, g.region.y, g.region.w, g.region.h].every(Number.isFinite)) g.region = intRect(g.region);
+    }
+    for (const it of p.items) if ([it.frame.x, it.frame.y, it.frame.w, it.frame.h, it.frame.rotation].every(Number.isFinite)) it.frame = intFrame(it.frame);
     const unframed = p.items.filter((it) => it.kind === 'photo' && !(it.frame.w > 0 && it.frame.h > 0));
     for (const it of unframed) it.groupId = null;
     arrangeInto(p, unframed, 'auto-rows');

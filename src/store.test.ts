@@ -60,16 +60,16 @@ describe('addAssets', () => {
     const a = frame(out[0]), b = frame(out[1]);
     close(a.w, 900); close(a.h, 675);
     close(b.h, 900); close(b.w, 675);
-    close(a.x + a.w / 2, 5000); close(a.y + a.h / 2, -1000);
-    close(b.x + b.w / 2, 5060); close(b.y + b.h / 2, -940);
+    close(a.x + a.w / 2, 5000, 0.51); close(a.y + a.h / 2, -1000, 0.51);   // integer frames: centred to the unit
+    close(b.x + b.w / 2, 5060, 0.51); close(b.y + b.h / 2, -940, 0.51);
     expect(ids().slice(-2)).toEqual(out);
     expect(getProject().canvas.frame).toBe(null);
     // no `at` → centre of the default 3000×2250 view rect (or the frame centre)
     const [c] = add(4);
-    close(frame(c).x + frame(c).w / 2, 1500); close(frame(c).y + frame(c).h / 2, 1125);
+    close(frame(c).x + frame(c).w / 2, 1500, 0.51); close(frame(c).y + frame(c).h / 2, 1125, 0.51);
     actions.setFrame({ x: 100, y: 100, w: 400, h: 200 });
     const [d] = add(5);
-    close(frame(d).x + frame(d).w / 2, 300); close(frame(d).y + frame(d).h / 2, 200);
+    close(frame(d).x + frame(d).w / 2, 300, 0.51); close(frame(d).y + frame(d).h / 2, 200, 0.51);
   });
 
   it('dedupes by path; existing asset is reused, never a duplicate item', () => {
@@ -104,7 +104,7 @@ describe('content actions', () => {
     const b = actions.placeAsset('a1', 1000, 800);
     expect(a).not.toBe(b);
     expect(ids()).toEqual(['i1', a, b]);
-    close(frame(b).x + frame(b).w / 2, 1000); close(frame(b).y + frame(b).h / 2, 800);
+    close(frame(b).x + frame(b).w / 2, 1000, 0.51); close(frame(b).y + frame(b).h / 2, 800, 0.51);
     expect(getUI().selection).toEqual([b]);
     expect(actions.placeAsset('nope', 0, 0)).toBe('');
   });
@@ -541,7 +541,9 @@ describe('frame & canvas actions', () => {
 
   it('setFrameAspect keeps centre and area (from frame, content+padding, or 3000×2250 at 0,0)', () => {
     const check = (f: { x: number; y: number; w: number; h: number }, cx: number, cy: number, area: number, ratio: number) => {
-      close(f.x + f.w / 2, cx, 1e-6); close(f.y + f.h / 2, cy, 1e-6); close(f.w * f.h, area, 1e-3); close(f.w / f.h, ratio);
+      // integer frame: centre to the unit, area / ratio to rounding
+      close(f.x + f.w / 2, cx, 0.51); close(f.y + f.h / 2, cy, 0.51); close(f.w * f.h / area, 1, 1e-3); close(f.w / f.h, ratio, 1e-3);
+      [f.x, f.y, f.w, f.h].forEach((v) => expect(Number.isInteger(v)).toBe(true));
     };
     actions.setFrameAspect(1);
     check(getProject().canvas.frame!, 1500, 1125, 3000 * 2250, 1);
@@ -705,8 +707,8 @@ describe('file', () => {
     expect(getItem('i9')!.crop).toEqual({ zoom: 2, offsetX: 0.1, offsetY: 0.5 });
     // arranged in auto rows
     close(frame('i9').x, 20);
-    close(frame('i9').w / frame('i9').h, 1.5);
-    close(frame('i12').w / frame('i12').h, 2 / 3);
+    close(frame('i9').w / frame('i9').h, 1.5, 0.01);
+    close(frame('i12').w / frame('i12').h, 2 / 3, 0.01);
     close(frame('i12').x + frame('i12').w, ARRANGE_WIDTH - 20);
     close(frame('i9').y, 20);
     expect(getUI()).toEqual({ selection: [], cropItem: null, editingText: null, projectPath: '/old.tych', dirty: false, message: null, editingFrame: false });
@@ -1087,13 +1089,13 @@ describe('v4 arrange & layout groups', () => {
     const h2 = frame('i2').h;
     ids().forEach((id, i) => {
       close(frame(id).h, h2);
-      close(frame(id).x + frame(id).w / 2, c[i].x); close(frame(id).y + frame(id).h / 2, c[i].y);
-      close(frame(id).w / frame(id).h, c[i].a);
+      close(frame(id).x + frame(id).w / 2, c[i].x, 0.51); close(frame(id).y + frame(id).h / 2, c[i].y, 0.51);
+      close(frame(id).w / frame(id).h, c[i].a, 0.01);
     });
     const areas = ids().map((id) => frame(id).w * frame(id).h);
     const avg = areas.reduce((s, v) => s + v, 0) / 3;
     actions.normalize(ids(), 'area', 'average');
-    ids().forEach((id) => close(frame(id).w * frame(id).h, avg, 1e-3));
+    ids().forEach((id) => close(frame(id).w * frame(id).h / avg, 1, 5e-3));
     actions.normalize(ids(), 'width', 'average');
     ids().forEach((id) => close(frame(id).w, frame('i1').w));
   });
@@ -1226,5 +1228,172 @@ describe('v4 frame / duplicate / nudge / lockPosition', () => {
     actions.loadProject(bad, '/b.tych');
     expect(getProject().groups).toEqual([]);
     expect(getItem('i2')!.groupId).toBe(null);
+  });
+});
+
+describe('integer geometry', () => {
+  const isInt = (f: { x: number; y: number; w: number; h: number }) => [f.x, f.y, f.w, f.h].every(Number.isInteger);
+  const allInt = () => getProject().items.forEach((it) => expect(isInt(it.frame)).toBe(true));
+
+  it('setFrames / updateItem / setFrame / setCanvas round to whole units (rotation to 0.1°)', () => {
+    add(1, 2);
+    actions.setFrames([{ id: 'i1', frame: { x: 5.4, y: 7.6, w: 100.5, h: 99.49, rotation: 12.345 } }]);
+    expect(frame('i1')).toEqual({ x: 5, y: 8, w: 101, h: 99, rotation: 12.3 });
+    actions.updateItem('i2', { frame: { x: -3.5, y: -0.2, rotation: -0.04 } });
+    expect(frame('i2').x).toBe(-3); expect(frame('i2').y).toBe(0); expect(Object.is(frame('i2').y, 0)).toBe(true);
+    expect(Object.is(frame('i2').rotation, 0)).toBe(true);
+    actions.setFrames([{ id: 'i1', frame: { w: 19.6 } }]);   // rounds, then clamps
+    expect(frame('i1').w).toBe(20);
+    actions.setFrame({ x: 0.4, y: 1.6, w: 1000.5, h: 700.49 });
+    expect(getProject().canvas.frame).toEqual({ x: 0, y: 2, w: 1001, h: 700 });
+    actions.setCanvas({ frame: { x: 1.2, y: 2.7, w: 300.3, h: 200.8 } });
+    expect(getProject().canvas.frame).toEqual({ x: 1, y: 3, w: 300, h: 201 });
+    // a frame equal after rounding is a no-op
+    actions.setFrame({ x: 1.1, y: 3, w: 300, h: 201 });
+    undo();
+    expect(getProject().canvas.frame).toEqual({ x: 0, y: 2, w: 1001, h: 700 });
+  });
+
+  it('setArrange / setGroup round gap and margin', () => {
+    actions.setArrange({ gap: 23.6, margin: 10.2 });
+    expect(getProject().arrange).toMatchObject({ gap: 24, margin: 10 });
+    add(1, 2, 3);
+    const g = actions.arrange(null)!;
+    actions.setGroup(g, { gap: 7.5, margin: 3.4 });
+    expect(getGroup(g)).toMatchObject({ gap: 8, margin: 3 });
+    allInt();
+  });
+
+  it('arrange into an awkward frame (w 2999, odd aspects, odd gap) → integer frames, exact gaps, rows span the frame', () => {
+    const dims: [number, number][] = [[4000, 2919], [1000, 1639], [3001, 1033], [1234, 1222], [777, 1009], [1618, 1000], [333, 1000]];
+    actions.addAssets(dims.map(([w, h], i) => asset(i + 1, w, h)));
+    actions.setFrame({ x: 13, y: -7, w: 2999, h: 2001 });
+    actions.setArrange({ gap: 23, margin: 37 });
+    for (const resizeFrame of [true, false]) {
+      actions.setArrange({ resizeFrame, template: 'auto-rows' });
+      actions.arrange(null);
+      allInt();
+      const f = getProject().canvas.frame!;
+      expect(isInt(f)).toBe(true);
+      const fs = ids().map(frame);
+      const rows = new Map<number, FrameRect[]>();
+      for (const q of fs) rows.set(q.y, [...(rows.get(q.y) ?? []), q]);
+      const sorted = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([, r]) => r.sort((a, b) => a.x - b.x));
+      for (const row of sorted) {
+        expect(row[0].x).toBe(13 + 37);
+        expect(row[row.length - 1].x + row[row.length - 1].w).toBe(13 + 2999 - 37);
+        for (let j = 1; j < row.length; j++) expect(row[j].x - (row[j - 1].x + row[j - 1].w)).toBe(23);
+      }
+      for (let k = 1; k < sorted.length; k++) expect(sorted[k][0].y - (sorted[k - 1][0].y + sorted[k - 1][0].h)).toBe(23);
+      const last = sorted[sorted.length - 1][0];
+      expect(last.y + last.h).toBe(f.y + f.h - 37);
+    }
+    for (const t of ['grid-auto', '2x2', '3x3', 'big-left', 'big-top'] as const) {
+      actions.setArrange({ template: t });
+      actions.arrange(null);
+      allInt();
+    }
+  });
+
+  it('moveGutter stays integer (fractional deltas are rounded) and keeps the gap', () => {
+    add(1, 2, 3);
+    actions.setArrange({ template: '1x3', gap: 23 });
+    const g = actions.arrange(null)!;
+    const L0 = frame('i1');
+    const at = L0.x + L0.w + 23 / 2;
+    expect(actions.moveGutter(g, { axis: 'x', at }, 10.7)).toBe(11);
+    allInt();
+    expect(frame('i2').x - (frame('i1').x + frame('i1').w)).toBe(23);
+    expect(actions.moveGutter(g, { axis: 'x', at: at + 11 }, 0.3)).toBe(0);
+    expect(getItem('i1')!.groupId).toBe(g);
+  });
+
+  it('align / distribute / normalize / sizeFrameToPhoto / pile / pack / spread / duplicate keep frames integer', () => {
+    actions.addAssets([asset(1, 4001, 2999), asset(2, 1001, 1777), asset(3, 999, 1000)]);
+    actions.setFrames([
+      { id: 'i1', frame: { x: 0, y: 0, w: 333, h: 211, rotation: 13 } },
+      { id: 'i2', frame: { x: 501, y: 97, w: 171, h: 303 } },
+      { id: 'i3', frame: { x: 1203, y: 41, w: 99, h: 101, rotation: -31 } },
+    ]);
+    const all = ['i1', 'i2', 'i3'];
+    for (const op of ['left', 'right', 'hcenter', 'top', 'bottom', 'vcenter'] as const) { actions.align(all, op); allInt(); undo(); }
+    actions.distribute(all, 'h'); allInt();
+    actions.distribute(all, 'v'); allInt();
+    actions.normalize(all, 'area', 'average'); allInt();
+    actions.normalize(all, 'width', 'first'); allInt();
+    actions.sizeFrameToPhoto('i2'); allInt();
+    actions.pile(null, mulberry32(9)); allInt();
+    getProject().items.forEach((it) => expect(it.frame.rotation).toBe(Math.round(it.frame.rotation * 10) / 10));
+    actions.pack(null); allInt();
+    actions.spreadEvenly(null); allInt();
+    noOverlap(all);
+    actions.nudgeResize(all, 1, -1); allInt();
+    const [c] = actions.duplicate(['i1']);
+    actions.setFrames([{ id: c, frame: { w: frame('i1').w + 1 } }]);   // centre offset becomes x.5
+    actions.recordDuplicateDelta(['i1'], [c]);
+    actions.select([c]);
+    actions.duplicateRepeat(); allInt();
+    actions.copy(['i1']); actions.paste(); allInt();
+    const tx = actions.addText({ x: 10.5, y: 3.3 }); expect(isInt(frame(tx))).toBe(true);
+    const sh = actions.addShape('rect', { x: -0.5, y: 7.7 }); expect(isInt(frame(sh))).toBe(true);
+    actions.placeAsset('a2', 0.3, 0.6); allInt();
+  });
+
+  it('distribute: integer gaps, the remainder goes to the first gaps', () => {
+    const mk = (xs: number[]) => {
+      __resetForTests(); __setNow(() => t);
+      xs.forEach((x) => { const id = actions.addShape('rect'); actions.setFrames([{ id, frame: { x, y: 0, w: 100, h: 50 } }]); });
+    };
+    mk([0, 10, 301]);                 // free = 401 - 300 = 101 over 2 gaps → 51, 50
+    actions.distribute(['i1', 'i2', 'i3'], 'h');
+    expect(['i1', 'i2', 'i3'].map((id) => frame(id).x)).toEqual([0, 151, 301]);
+    mk([0, 5, 7, 503]);               // free = 603 - 400 = 203 over 3 gaps → 68, 68, 67
+    actions.distribute(['i1', 'i2', 'i3', 'i4'], 'h');
+    expect(['i1', 'i2', 'i3', 'i4'].map((id) => frame(id).x)).toEqual([0, 168, 336, 503]);
+    mk([0, 100, 400]);                // free 200 divides evenly → 100, 100
+    actions.distribute(['i1', 'i2', 'i3'], 'h');
+    expect(['i1', 'i2', 'i3'].map((id) => frame(id).x)).toEqual([0, 200, 400]);
+  });
+
+  it('frameToContent / frameSelection / fitFrameAxis / setFrameAspect give integer frames enclosing the content', () => {
+    const s1 = actions.addShape('rect', { x: 0, y: 0 });
+    actions.updateItem(s1, { frame: { rotation: 17 } });   // fractional rotated bounds
+    actions.addShape('ellipse', { x: 1001, y: 333 });
+    const b = contentBounds(getProject().items)!, pad = getProject().canvas.padding;
+    actions.frameToContent();
+    const f = getProject().canvas.frame!;
+    expect(isInt(f)).toBe(true);
+    const fl = (v: number) => Math.floor(v + 1e-6), ce = (v: number) => Math.ceil(v - 1e-6);   // float-noise tolerant
+    expect(f.x).toBe(fl(b.x - pad)); expect(f.y).toBe(fl(b.y - pad));
+    expect(f.x + f.w).toBe(ce(b.x + b.w + pad)); expect(f.y + f.h).toBe(ce(b.y + b.h + pad));
+    actions.frameSelection([s1]);
+    expect(isInt(getProject().canvas.frame!)).toBe(true);
+    actions.fitFrameAxis('x');
+    expect(isInt(getProject().canvas.frame!)).toBe(true);
+    actions.setFrameAspect(16 / 9);
+    expect(isInt(getProject().canvas.frame!)).toBe(true);
+  });
+
+  it('loadProject rounds legacy fractional frames, canvas frame, arrange and group settings', () => {
+    const raw = {
+      version: 3,
+      canvas: { frame: { x: 0.4, y: -0.6, w: 1000.5, h: 800.49 }, background: '#ffffff', padding: 48, backgroundImage: null },
+      arrange: { template: '2x2', gap: 10.6, margin: 20.4, fit: 'fill', resizeFrame: false },
+      assets: [{ id: 'a1', path: '/p/1.jpg', name: '1.jpg', width: 400, height: 300 }],
+      items: [
+        { id: 'i1', kind: 'photo', assetId: 'a1', groupId: 'g1', frame: { x: 10.4, y: 20.6, w: 400.5, h: 299.5, rotation: 5.04 } },
+        { id: 'i2', kind: 'photo', assetId: 'a1', groupId: 'g1', frame: { x: 420.9, y: 20.6, w: 400.5, h: 299.5, rotation: 0 } },
+      ],
+      groups: [{ id: 'g1', template: '1x2', gap: 9.5, margin: 0.4, radius: 0, fit: 'fill', region: { x: 10.4, y: 20.6, w: 811.2, h: 300.1 }, itemIds: ['i1', 'i2'] }],
+    };
+    actions.loadProject(raw, '/legacy.tych');
+    const p = getProject();
+    expect(frame('i1')).toEqual({ x: 10, y: 21, w: 401, h: 300, rotation: 5 });
+    expect(frame('i2')).toEqual({ x: 421, y: 21, w: 401, h: 300, rotation: 0 });
+    expect(p.canvas.frame).toEqual({ x: 0, y: -1, w: 1001, h: 800 });
+    expect(p.arrange).toMatchObject({ gap: 11, margin: 20 });
+    expect(getGroup('g1')).toMatchObject({ gap: 10, margin: 0, region: { x: 10, y: 21, w: 811, h: 300 }, itemIds: ['i1', 'i2'] });
+    expect(getItem('i1')!.groupId).toBe('g1');   // rounding on load does not detach
+    expect(canUndo()).toBe(false);
   });
 });

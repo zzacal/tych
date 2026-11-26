@@ -11,6 +11,7 @@ const W = ARRANGE_WIDTH;
 const canvas = { x: 0, y: 0, width: W, height: 2250 };
 const opts = (o: Partial<ArrangeOpts> = {}): ArrangeOpts => ({ template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeFrame: true, ...o });
 const close = (a: number, b: number, eps = 1e-6) => expect(Math.abs(a - b)).toBeLessThan(eps);
+const allInt = (fs: FrameRect[]) => fs.forEach((f) => [f.x, f.y, f.w, f.h].forEach((v) => expect(Number.isInteger(v)).toBe(true)));
 
 /** Group frames into rows by y (auto rows). */
 function rowsOf(frames: FrameRect[]): FrameRect[][] {
@@ -53,18 +54,19 @@ describe('partitions', () => {
 describe('auto-rows', () => {
   const as = [1.5, 0.75, 1.333, 1, 1.777, 0.66, 1.5];
 
-  it('rows span the width exactly, aspect preserved with resizeFrame, rotation 0', () => {
+  it('rows span the width exactly, aspect preserved (to the unit) with resizeFrame, rotation 0', () => {
     const r = arrangeFrames(as, canvas, opts());
     expect(r.placed).toBe(as.length);
     expect(r.frames.length).toBe(as.length);
-    r.frames.forEach((f, i) => { close(f.w / f.h, as[i]); expect(f.rotation).toBe(0); });
+    r.frames.forEach((f, i) => { close(f.w / f.h, as[i], 0.01); expect(f.rotation).toBe(0); });
+    allInt(r.frames);
     for (const row of rowsOf(r.frames)) {
-      close(row[0].x, 48);
-      close(row[row.length - 1].x + row[row.length - 1].w, W - 48);
-      for (let j = 1; j < row.length; j++) close(row[j].x - (row[j - 1].x + row[j - 1].w), 24);
+      expect(row[0].x).toBe(48);
+      expect(row[row.length - 1].x + row[row.length - 1].w).toBe(W - 48);
+      for (let j = 1; j < row.length; j++) expect(row[j].x - (row[j - 1].x + row[j - 1].w)).toBe(24);
     }
     const last = r.frames.reduce((m, f) => Math.max(m, f.y + f.h), 0);
-    close(r.height, last + 48);
+    expect(r.height).toBe(last + 48);
     // pleasant-ish overall aspect
     expect(W / r.height).toBeGreaterThan(0.6);
     expect(W / r.height).toBeLessThan(3);
@@ -95,15 +97,16 @@ describe('auto-rows', () => {
     const c = { x: 0, y: 0, width: W, height: 1000 };
     const r = arrangeFrames([1, 1, 1, 1, 0.5, 0.5], c, opts({ resizeFrame: false, fit: 'pad' }));
     expect(r.height).toBe(1000);
-    r.frames.forEach((f, i) => close(f.w / f.h, [1, 1, 1, 1, 0.5, 0.5][i]));
+    r.frames.forEach((f, i) => close(f.w / f.h, [1, 1, 1, 1, 0.5, 0.5][i], 0.01));
+    allInt(r.frames);
     const x0 = Math.min(...r.frames.map((f) => f.x)), x1 = Math.max(...r.frames.map((f) => f.x + f.w));
     const y0 = Math.min(...r.frames.map((f) => f.y)), y1 = Math.max(...r.frames.map((f) => f.y + f.h));
     expect(y0).toBeGreaterThanOrEqual(-1e-9);
     expect(y1).toBeLessThanOrEqual(1000 + 1e-9);
     expect(x0).toBeGreaterThanOrEqual(0);
     expect(x1).toBeLessThanOrEqual(W + 1e-9);
-    close(x0, W - x1, 1e-6);
-    close(y0, 1000 - y1, 1e-6);
+    close(x0, W - x1, 1.01);
+    close(y0, 1000 - y1, 1.01);
   });
 
   it('single photo and invalid aspects', () => {
@@ -277,7 +280,8 @@ describe('v4 helpers', () => {
     for (let i = 0; i < out.length; i++)
       for (let j = i + 1; j < out.length; j++) expect(boxesOverlap(grow(out[i]), grow(out[j]))).toBe(false);
     const c0 = centre(fs), c1 = centre(out);
-    close(c0.x, c1.x, 1e-6); close(c0.y, c1.y, 1e-6);
+    close(c0.x, c1.x, 1.01); close(c0.y, c1.y, 1.01);
+    out.forEach((o) => { expect(Number.isInteger(o.x)).toBe(true); expect(Number.isInteger(o.y)).toBe(true); });
     expect(out[4].rotation).toBe(25);
     // first item is top-left of the first shelf
     const b0 = rotatedBounds(out[0]);
@@ -300,5 +304,119 @@ describe('v4 helpers', () => {
     expect(o.frames[1]).toEqual(fs[1]); expect(o.frames[3]).toEqual(fs[3]);
     const none = gutterMove(fs, 'x', 230, 20, 10);   // outer edge: no "after" side
     expect(none.applied).toBe(0); expect(none.frames).toBe(fs);
+  });
+});
+
+describe('integer geometry (awkward sizes)', () => {
+  const as7 = [1.37, 0.61, 2.9, 1.01, 0.77, 1.618, 0.333];
+  const region = { x: 13, y: -7, width: 2999, height: 2001 };
+  const g = 23, m = 37;
+  const left = region.x + m, right = region.x + region.width - m, top = region.y + m;
+  const all: Template[] = ['auto-rows', 'grid-auto', '1x2', '2x1', '1x3', '3x1', '2x2', '2x3', '3x2', '3x3', 'big-left', 'big-top'];
+  const modes: [boolean, 'fill' | 'pad'][] = [[true, 'fill'], [false, 'fill'], [false, 'pad']];
+  for (const t of all) {
+    for (const [resizeFrame, fit] of modes) {
+      it(`${t} (resizeFrame=${resizeFrame}, ${fit}): integer frames, exact gaps, spans the region`, () => {
+        const res = arrangeFrames(as7, region, opts({ template: t, gap: g, margin: m, resizeFrame, fit }));
+        const fs = res.frames;
+        expect(fs.length).toBe(res.placed);
+        allInt(fs);
+        expect(Number.isInteger(res.height)).toBe(true);
+        if (!resizeFrame) expect(res.height).toBe(region.height);
+        fs.forEach((f) => { expect(f.w).toBeGreaterThan(0); expect(f.h).toBeGreaterThan(0); });
+        for (let i = 0; i < fs.length; i++) for (let j = i + 1; j < fs.length; j++) expect(boxesOverlap(fs[i], fs[j])).toBe(false);
+        const bottom = region.y + res.height - m;
+        const scaled = t === 'auto-rows' && fit === 'pad' && !resizeFrame;   // pad: block scaled down & centred
+        if (t === 'big-left') {
+          const [a, b, c] = fs;
+          expect([a.x, a.y, a.y + a.h]).toEqual([left, top, bottom]);
+          expect(b.x - (a.x + a.w)).toBe(g); expect(b.x + b.w).toBe(right); expect(c.x).toBe(b.x); expect(c.w).toBe(b.w);
+          expect(b.y).toBe(top); expect(c.y - (b.y + b.h)).toBe(g); expect(c.y + c.h).toBe(bottom);
+          return;
+        }
+        if (t === 'big-top') {
+          const [a, b, c] = fs;
+          expect([a.x, a.y, a.x + a.w]).toEqual([left, top, right]);
+          expect(b.y - (a.y + a.h)).toBe(g); expect(c.y).toBe(b.y); expect(b.y + b.h).toBe(bottom); expect(c.h).toBe(b.h);
+          expect(b.x).toBe(left); expect(c.x - (b.x + b.w)).toBe(g); expect(c.x + c.w).toBe(right);
+          return;
+        }
+        const rows = rowsOf(fs);
+        const G = scaled ? (rows.length > 1 ? rows[1][0].y - (rows[0][0].y + rows[0][0].h) : rows[0].length > 1 ? rows[0][1].x - (rows[0][0].x + rows[0][0].w) : 0) : g;
+        rows.forEach((row) => {
+          row.forEach((f) => { expect(f.y).toBe(row[0].y); expect(f.h).toBe(row[0].h); });
+          for (let j = 1; j < row.length; j++) expect(row[j].x - (row[j - 1].x + row[j - 1].w)).toBe(G);
+          if (!scaled) expect(row[0].x).toBe(left);
+          if (t === 'auto-rows' && !scaled) expect(row[row.length - 1].x + row[row.length - 1].w).toBe(right);
+        });
+        for (let k = 1; k < rows.length; k++) expect(rows[k][0].y - (rows[k - 1][0].y + rows[k - 1][0].h)).toBe(G);
+        if (!scaled) expect(rows[0][0].y).toBe(top);
+        // full grids / auto rows end exactly at the region's inner bottom-right
+        const full = t === 'auto-rows' || templateCells(t as Exclude<Template, 'auto-rows'>, as7.length) === fs.length;
+        if (!scaled && full) {
+          expect(Math.max(...fs.map((f) => f.x + f.w))).toBe(right);
+          expect(Math.max(...fs.map((f) => f.y + f.h))).toBe(bottom);
+        }
+        if (scaled) {
+          // inside the region, all rows equally wide, block centred to the unit
+          const x0 = Math.min(...fs.map((f) => f.x)), x1 = Math.max(...fs.map((f) => f.x + f.w));
+          rows.forEach((row) => { expect(row[0].x).toBe(x0); expect(row[row.length - 1].x + row[row.length - 1].w).toBe(x1); });
+          expect(x0).toBeGreaterThanOrEqual(region.x); expect(x1).toBeLessThanOrEqual(region.x + region.width);
+        }
+        // grid cells differ by at most 1 unit from each other
+        if (t !== 'auto-rows') {
+          const ws = fs.map((f) => f.w), hs = fs.map((f) => f.h);
+          expect(Math.max(...ws) - Math.min(...ws)).toBeLessThanOrEqual(1);
+          expect(Math.max(...hs) - Math.min(...hs)).toBeLessThanOrEqual(1);
+        }
+      });
+    }
+  }
+
+  it('fractional region / gap / margin inputs are rounded', () => {
+    const res = arrangeFrames([1.3, 0.7, 1], { x: 0.4, y: 10.6, width: 1000.5, height: 800.2 }, opts({ gap: 10.6, margin: 20.4 }));
+    allInt(res.frames);
+    expect(Number.isInteger(res.height)).toBe(true);
+    expect(res.frames[0].x).toBe(20);
+    expect(res.frames[0].y).toBe(31);
+    const r0 = rowsOf(res.frames)[0];
+    for (let j = 1; j < r0.length; j++) expect(r0[j].x - (r0[j - 1].x + r0[j - 1].w)).toBe(11);
+  });
+
+  it('defaultPhotoFrame, pile, spread are integer', () => {
+    const d = defaultPhotoFrame(1.37, { x: 100.3, y: -50.7 }, 2);
+    allInt([d]);
+    expect(d.w).toBe(900); expect(d.h).toBe(657);
+    const fs = [0, 1, 2, 3, 4].map((i) => ({ x: i * 37, y: i * 11, w: 333, h: 211, rotation: i * 7 }));
+    const p = pileFrames(fs, mulberry32(5));
+    allInt(p);
+    p.forEach((f) => expect(f.rotation).toBe(Math.round(f.rotation * 10) / 10));
+    const sp = spreadFrames(fs);
+    allInt(sp);
+    for (let i = 0; i < sp.length; i++)
+      for (let j = i + 1; j < sp.length; j++) expect(boxesOverlap(rotatedBounds(sp[i]), rotatedBounds(sp[j]))).toBe(false);
+    const pk = packFrames(fs, 7);
+    allInt(pk);
+    for (let i = 0; i < pk.length; i++)
+      for (let j = i + 1; j < pk.length; j++) expect(boxesOverlap(rotatedBounds(pk[i]), rotatedBounds(pk[j]))).toBe(false);
+    // unrotated integer frames pack with exactly `gap` between neighbours on a shelf
+    const flat = packFrames([0, 1, 2].map((i) => ({ x: i * 10, y: 0, w: 101, h: 50, rotation: 0 })), 7);
+    allInt(flat);
+    const sorted = [...flat].sort((a, b) => a.y - b.y || a.x - b.x);
+    if (sorted[1].y === sorted[0].y) expect(sorted[1].x - (sorted[0].x + sorted[0].w)).toBe(7);
+  });
+
+  it('gutterMove rounds the delta to whole units; sub-unit deltas are a no-op', () => {
+    const fs = [{ x: 0, y: 0, w: 100, h: 100 }, { x: 123, y: 0, w: 100, h: 100 }];
+    const r = gutterMove(fs, 'x', 111.5, 23, 10.6);
+    expect(r.applied).toBe(11);
+    allInt(r.frames.map((f) => ({ ...f, rotation: 0 })));
+    expect(r.frames[0].w).toBe(111); expect(r.frames[1].x).toBe(134); expect(r.frames[1].w).toBe(89);
+    expect(r.frames[1].x - (r.frames[0].x + r.frames[0].w)).toBe(23);
+    const z = gutterMove(fs, 'x', 111.5, 23, 0.4);
+    expect(z.applied).toBe(0); expect(z.frames).toBe(fs);
+    const neg = gutterMove(fs, 'x', 111.5, 23, -7.5);
+    expect(neg.applied).toBe(-7);   // Math.round(-7.5) = -7
+    expect(neg.frames[1].x - (neg.frames[0].x + neg.frames[0].w)).toBe(23);
   });
 });

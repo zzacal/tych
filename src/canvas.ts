@@ -9,7 +9,7 @@ import { contentBounds, exportRegion, photoPlacement, rotatedBounds } from './mo
 import type { CanvasFrame, FrameRect, Item, LayoutGroup, Project } from './model';
 import { actions, getItem, getProject, getUI, subscribe } from './store';
 import { buildItemNode, localImageAttrs, renderBackground, updateItemNode, type RenderCtx } from './render';
-import { measure, snapMove, snapResize, type Guide } from './snapping';
+import { measure, roundResize, roundRotation, snapMove, snapResize, spacing, type Guide, type SnapTargets } from './snapping';
 
 export interface CanvasApi {
   refresh(): void;
@@ -40,7 +40,9 @@ type Pt = { x: number; y: number };
 type TBox = { x: number; y: number; width: number; height: number; rotation: number };
 /** One local axis of a box being resized (local coords in absolute px, relative to the start box's top-left). */
 interface Axis { lo: number; hi: number; size0: number; moving: 'lo' | 'hi' | null; vec: Pt }
-interface Resize { kind: 'items' | 'frame'; start: TBox | null; exclude: Set<string>; ratio: boolean }
+/** Active Transformer gesture. `starts` = frames at transformstart (items by id, the canvas frame as ''); `snapGuides` =
+ *  the guides of the last boundBoxFunc step, drawn together with the live spacing once the step is baked. */
+interface Resize { kind: 'items' | 'frame'; start: TBox | null; exclude: Set<string>; ratio: boolean; starts: Map<string, Box>; snapGuides: Guide[] }
 type Edge = 'left' | 'right' | 'top' | 'bottom';
 /** A draggable gutter of a layout group (doc units). axis 'x' = vertical line moved along x. */
 interface Gutter { groupId: string; axis: 'x' | 'y'; at: number; lo: number; hi: number; pairs: { a: string; b: string; lo: number; hi: number }[] }
@@ -48,6 +50,8 @@ interface Gutter { groupId: string; axis: 'x' | 'y'; at: number; lo: number; hi:
 const ACCENT = '#2b7cff';
 const GUIDE = '#ff00aa';
 const MEASURE = '#e5242b';
+const DISTANCE = '#5a7896';   // always-on spacing lines (neutral grey-blue)
+const DIMS = 'rgba(40,40,46,0.85)'; // live X,Y / W×H label
 const FIT_PAD = 48;
 const MIN_VIEW = 0.02, MAX_VIEW = 8;
 const SNAP_PX = 6;
@@ -60,8 +64,6 @@ const GHOST_OPACITY = 0.35;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const normRot = (r: number) => { let v = r % 360; if (v < 0) v += 360; if (Math.abs(v - 360) < 1e-9) v = 0; return Math.round(v * 1e6) / 1e6; };
-/** Drop float noise from baked transforms (snapped values stay exact). */
-const r6 = (v: number) => Math.round(v * 1e6) / 1e6;
 const unionBox = (bs: Box[]): Box | null => {
   if (!bs.length) return null;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -628,13 +630,17 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const snapThreshold = () => SNAP_PX / view.scale;
 
   /** Small label (screen-constant size) centred on a doc point. */
-  function label(x: number, y: number, text: string, color: string) {
+  function label(x: number, y: number, text: string, color: string, opts: { pill?: boolean; topLeft?: boolean; name?: string } = {}) {
     const k = 1 / view.scale;
-    const t = new Konva.Text({ text, fontSize: 11, fontFamily: 'system-ui, sans-serif', fill: '#ffffff', padding: 2, listening: false });
-    const w = t.width(), h = t.height();
-    const g = new Konva.Group({ name: 'guide-label', x, y, scaleX: k, scaleY: k, listening: false });
-    g.add(new Konva.Rect({ x: -w / 2, y: -h / 2, width: w, height: h, fill: color, cornerRadius: 2, listening: false }));
-    t.setAttrs({ x: -w / 2, y: -h / 2 });
+    const t = new Konva.Text({ text, fontSize: 11, fontFamily: 'system-ui, sans-serif', fill: '#ffffff', padding: opts.pill ? 3 : 2, listening: false });
+    const w = t.width() + (opts.pill ? 4 : 0), h = t.height();
+    const ox = opts.topLeft ? 0 : -w / 2, oy = opts.topLeft ? 0 : -h / 2;
+    const g = new Konva.Group({ name: opts.name ?? 'guide-label', x, y, scaleX: k, scaleY: k, listening: false });
+    g.add(new Konva.Rect({
+      x: ox, y: oy, width: w, height: h, fill: color, cornerRadius: opts.pill ? h / 2 : 2, listening: false,
+      ...(opts.pill ? { stroke: 'rgba(255,255,255,0.7)', strokeWidth: 1 } : {}), // legible on the dark pasteboard too
+    }));
+    t.setAttrs({ x: ox + (opts.pill ? 2 : 0), y: oy });
     g.add(t);
     guides.add(g);
   }
@@ -677,8 +683,34 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
         ticks(MEASURE, 'guide-measure');
         label(mxp, myp, g.label, MEASURE);
         break;
+      case 'distance':
+        line([g.x1, g.y1, g.x2, g.y2], DISTANCE, 'guide-distance');
+        ticks(DISTANCE, 'guide-distance');
+        label(mxp, myp, g.label, DISTANCE, { pill: true, name: 'guide-distance-label' });
+        break;
     }
   }
+  /**
+   * Live overlay of a move / resize / frame-edit step, redrawn on every pointer step whether or not anything snapped:
+   * the snap guides, the always-on distances from `box` (final, whole-pixel bounds) to its nearest neighbours / frame
+   * edges — skipped where a magenta matched-gap bar already covers the same segment — and a small X,Y or W×H label
+   * just outside the box's bottom-right corner.
+   */
+  function drawLive(snapGs: readonly Guide[], box: Box | null, t: SnapTargets, text: string) {
+    guides.destroyChildren();
+    if (box) {
+      const gaps = snapGs.filter(g => g.kind === 'gap');
+      const same = (a: Guide, b: Guide) => Math.abs(a.x1 - b.x1) < 1e-6 && Math.abs(a.y1 - b.y1) < 1e-6 && Math.abs(a.x2 - b.x2) < 1e-6 && Math.abs(a.y2 - b.y2) < 1e-6;
+      for (const g of spacing(box, t)) if (!gaps.some(q => same(q, g))) drawGuide(g);
+    }
+    for (const g of snapGs) drawGuide(g);
+    if (box && text) {
+      const k = 1 / view.scale;
+      label(box.x + box.w + 8 * k, box.y + box.h + 8 * k, text, DIMS, { pill: true, topLeft: true, name: 'guide-dims' });
+    }
+    uiLayer.batchDraw();
+  }
+  const fmt = (v: number) => String(Math.round(v * 10) / 10);
 
   /** Alt held + one item selected + hovering another item (not dragging) → red distance lines (Figma). */
   function drawMeasure() {
@@ -704,6 +736,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const anchor = t.getActiveAnchor() ?? '';
     const m = MIN_SIZE * view.scale;
     if (!rs || !anchor || anchor.startsWith('rotater')) {
+      if (rs) rs.snapGuides = [];
       return Math.abs(newBox.width) < m || Math.abs(newBox.height) < m ? oldBox : newBox;
     }
     if (!rs.start) rs.start = { ...oldBox };
@@ -776,7 +809,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
         gs = res.guides;
       }
     }
-    drawGuides(gs);
+    rs.snapGuides = [...gs]; // drawn with the live spacing after the step is baked to whole pixels (transform handler)
     return {
       x: s.x + X.lo * u.x + Y.lo * v.x, y: s.y + X.lo * u.y + Y.lo * v.y,
       width: X.hi - X.lo, height: Y.hi - Y.lo, rotation: r,
@@ -801,12 +834,15 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   tr.on('transformstart', () => {
     trKey = `transform:${++gesture}`;
     tr.centeredScaling(altDown);
-    rs = { kind: 'items', start: null, exclude: new Set(tr.nodes().map(n => n.id())), ratio: false };
+    const starts = new Map<string, Box>();
+    for (const n of tr.nodes()) { const it = getItem(n.id()); if (it) starts.set(it.id, { x: it.frame.x, y: it.frame.y, w: it.frame.w, h: it.frame.h }); }
+    rs = { kind: 'items', start: null, exclude: new Set(tr.nodes().map(n => n.id())), ratio: false, starts, snapGuides: [] };
   });
   tr.on('transform', (e) => {
     const ns = tr.nodes();
     if (e.target !== ns[ns.length - 1]) return; // Konva fires once per node; bake once per step
-    const scaleFont = !!rs?.ratio && !(tr.getActiveAnchor() ?? '').startsWith('rotater');
+    const rotating = (tr.getActiveAnchor() ?? '').startsWith('rotater');
+    const ratio = !!rs?.ratio && !rotating;
     const updates: { id: string; frame: FrameRect }[] = [];
     const fonts: { id: string; fontSize: number }[] = [];
     for (const n of ns) {
@@ -816,14 +852,30 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       const sx = Math.abs(n.scaleX()), sy = Math.abs(n.scaleY());
       const w = Math.max(MIN_SIZE, f.w * sx), h = Math.max(MIN_SIZE, f.h * sy);
       const cx = n.x(), cy = n.y();
-      n.setAttrs({ scaleX: 1, scaleY: 1, skewX: 0, skewY: 0, offsetX: w / 2, offsetY: h / 2 });
-      updates.push({ id: it.id, frame: { x: r6(cx - w / 2), y: r6(cy - h / 2), w: r6(w), h: r6(h), rotation: normRot(n.rotation()) } });
-      if (it.kind === 'text' && it.text && scaleFont && Math.abs(sy - 1) > 1e-9) fonts.push({ id: it.id, fontSize: Math.max(1, it.text.fontSize * sy) });
+      // whole pixels (x, y, w, h of the unrotated frame; rotation 0.1° unless on a 15° snap). The node is put on
+      // exactly the committed values, so what is seen while dragging is what is committed (no jump on release).
+      const raw = { x: cx - w / 2, y: cy - h / 2, w, h };
+      const b = roundResize(raw, rs?.starts.get(it.id) ?? { x: f.x, y: f.y, w: f.w, h: f.h }, ratio);
+      const rot = rotating ? normRot(roundRotation(n.rotation())) : f.rotation;
+      n.setAttrs({ x: b.x + b.w / 2, y: b.y + b.h / 2, scaleX: 1, scaleY: 1, skewX: 0, skewY: 0, offsetX: b.w / 2, offsetY: b.h / 2, rotation: rot });
+      updates.push({ id: it.id, frame: { x: b.x, y: b.y, w: b.w, h: b.h, rotation: rot } });
+      const fy = b.h / f.h;
+      if (it.kind === 'text' && it.text && ratio && Math.abs(fy - 1) > 1e-9) fonts.push({ id: it.id, fontSize: Math.max(1, it.text.fontSize * fy) });
     }
     batch(() => {
       for (const f of fonts) actions.updateItem(f.id, { text: { fontSize: f.fontSize } }, trKey || true);
       if (updates.length) actions.setFrames(updates, trKey || true);
     });
+    if (!rs) return;
+    const frames = updates.map(u => getItem(u.id)?.frame).filter((f): f is FrameRect => !!f);
+    const box = unionBox(frames.map(f => rotatedBounds(f)));
+    const one = frames.length === 1 ? frames[0] : null;
+    const text = rotating ? (one ? `${fmt(one.rotation)}°` : '')
+      : one ? `${fmt(one.w)} × ${fmt(one.h)}` : box ? `${fmt(box.w)} × ${fmt(box.h)}` : '';
+    if (!rotating) { drawLive(rs.snapGuides, box, snapTargets(rs.exclude, true), text); return; }
+    guides.destroyChildren(); // rotating: just the angle label
+    if (box && text) label(box.x + box.w + 8 / view.scale, box.y + box.h + 8 / view.scale, text, DIMS, { pill: true, topLeft: true, name: 'guide-dims' });
+    uiLayer.batchDraw();
   });
   tr.on('transformend', () => { trKey = ''; rs = null; guides.destroyChildren(); render(); });
 
@@ -832,14 +884,18 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   frameTr.on('transformstart', () => {
     frameKey = `frame:${++gesture}`;
     frameTr.centeredScaling(altDown);
-    rs = { kind: 'frame', start: null, exclude: new Set(), ratio: false };
+    const f = getProject().canvas.frame;
+    const starts = new Map<string, Box>(f ? [['', { x: f.x, y: f.y, w: f.w, h: f.h }]] : []);
+    rs = { kind: 'frame', start: null, exclude: new Set(), ratio: false, starts, snapGuides: [] };
   });
   frameProxy.on('transform', () => {
     const w = Math.max(MIN_SIZE, frameProxy.width() * Math.abs(frameProxy.scaleX()));
     const h = Math.max(MIN_SIZE, frameProxy.height() * Math.abs(frameProxy.scaleY()));
-    const x = frameProxy.x(), y = frameProxy.y();
-    frameProxy.setAttrs({ scaleX: 1, scaleY: 1, width: w, height: h, rotation: 0 });
-    actions.setFrame({ x: r6(x), y: r6(y), w: r6(w), h: r6(h) }, frameKey || true);
+    const raw = { x: frameProxy.x(), y: frameProxy.y(), w, h };
+    const b = roundResize(raw, rs?.starts.get('') ?? raw, !!rs?.ratio);
+    frameProxy.setAttrs({ x: b.x, y: b.y, scaleX: 1, scaleY: 1, width: b.w, height: b.h, rotation: 0 });
+    actions.setFrame(b, frameKey || true);
+    if (rs) drawLive(rs.snapGuides, b, snapTargets(new Set(), false), `${b.w} × ${b.h}`);
   });
   frameTr.on('transformend', () => { frameKey = ''; rs = null; guides.destroyChildren(); render(); });
 
@@ -1156,12 +1212,16 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (d.mode === 'frame') {
       setCursor('move');
       let dx = p.x - d.p0.x, dy = p.y - d.p0.y;
+      const t = snapTargets(new Set(), false);
+      let gs: Guide[] = [];
       if (!snapOff()) {
-        const sn = snapMove({ x: d.f0.x + dx, y: d.f0.y + dy, w: d.f0.w, h: d.f0.h }, snapTargets(new Set(), false), snapThreshold());
+        const sn = snapMove({ x: d.f0.x + dx, y: d.f0.y + dy, w: d.f0.w, h: d.f0.h }, t, snapThreshold());
         dx += sn.dx; dy += sn.dy;
-        drawGuides(sn.guides);
-      } else drawGuides([]);
-      actions.setFrame({ ...d.f0, x: d.f0.x + dx, y: d.f0.y + dy }, d.key);
+        gs = sn.guides;
+      }
+      const nf = { ...d.f0, x: Math.round(d.f0.x + dx), y: Math.round(d.f0.y + dy) }; // whole pixels, after snapping
+      actions.setFrame(nf, d.key);
+      drawLive(gs, nf, t, `${fmt(nf.x)}, ${fmt(nf.y)}`);
       return;
     }
     if (d.mode !== 'move') return;
@@ -1181,14 +1241,24 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     setCursor(d.dup ? 'copy' : 'move');
     let dx = p.x - d.p0.x, dy = p.y - d.p0.y;
     const ids = d.dup ? d.dup.to : d.frames.map(f => f.id);
+    const excl = new Set([...ids, ...d.frames.map(f => f.id)]);
+    if (d.dup) for (const id of d.dup.from) excl.delete(id); // Alt-drag: the originals stay put and are targets
+    const t = snapTargets(excl, true);
+    let gs: Guide[] = [];
     if (!snapOff()) {
-      const excl = new Set([...ids, ...d.frames.map(f => f.id)]);
-      if (d.dup) for (const id of d.dup.from) excl.delete(id); // Alt-drag: the originals stay put and are targets
-      const sn = snapMove({ ...d.bounds, x: d.bounds.x + dx, y: d.bounds.y + dy }, snapTargets(excl, true), snapThreshold());
+      const sn = snapMove({ ...d.bounds, x: d.bounds.x + dx, y: d.bounds.y + dy }, t, snapThreshold());
       dx += sn.dx; dy += sn.dy;
-      drawGuides(sn.guides);
-    } else drawGuides([]);
-    actions.setFrames(d.frames.map((f, i) => ({ id: ids[i], frame: { x: f.frame.x + dx, y: f.frame.y + dy } })), d.key);
+      gs = sn.guides;
+    }
+    // whole pixels after snapping: one integer delta for the whole selection, chosen so the (snapped) bounds land on
+    // the rounded position — integer snapped edges are kept exactly; every frame ends on integer x,y
+    const ix = Math.round(d.bounds.x + dx) - Math.round(d.bounds.x), iy = Math.round(d.bounds.y + dy) - Math.round(d.bounds.y);
+    const next = d.frames.map((f, i) => ({ id: ids[i], frame: { x: Math.round(f.frame.x) + ix, y: Math.round(f.frame.y) + iy } }));
+    actions.setFrames(next, d.key);
+    const finals = d.frames.map((f, i) => ({ ...f.frame, ...next[i].frame }));
+    const box = unionBox(finals.map(f => rotatedBounds(f)));
+    const pos = finals.length === 1 ? finals[0] : box;
+    drawLive(gs, box, t, pos ? `${fmt(pos.x)}, ${fmt(pos.y)}` : '');
   }
 
   function onPointerMove(e: PointerEvent) {
