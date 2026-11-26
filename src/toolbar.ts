@@ -1,6 +1,6 @@
 // Toolbar buttons. Pure view: handlers are supplied by main.ts.
 export interface ToolbarHandlers {
-  addPhotos(): void; shuffle(): void; open(): void; save(): void; exportImage(): void;
+  newProject(): void; addPhotos(): void; shuffle(): void; open(): void; save(): void; exportImage(): void;
   undo(): void; redo(): void; fitView(): void; zoomOut(): void; zoomIn(): void;
 }
 
@@ -27,12 +27,13 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
   };
   const sep = () => { const s = document.createElement('div'); s.className = 'sep'; el.appendChild(s); };
 
+  const neu = btn('New', `New project (${mod}N)`, h.newProject);
   const add = btn('Add photos', `Add photos (${mod}I)`, h.addPhotos);
   const shuffle = btn('Shuffle', `Shuffle order (${mod}R)`, h.shuffle);
   const open = btn('Open', `Open project (${mod}O)`, h.open);
   const save = btn('Save', `Save project (${mod}S, Save As: ${mod}Shift+S)`, h.save);
   const exp = btn('Export', `Export image (${mod}E)`, h.exportImage);
-  group(add, shuffle, open, save, exp);
+  group(neu, add, shuffle, open, save, exp);
   sep();
   const undo = btn('Undo', `Undo (${mod}Z)`, h.undo);
   const redo = btn('Redo', `Redo (${mod}Shift+Z)`, h.redo);

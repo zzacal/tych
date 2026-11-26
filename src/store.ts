@@ -6,7 +6,8 @@ import type { Asset, Crop, LayoutResult, Project } from './model';
 export interface UIState { selected: number; cropMode: boolean; projectPath: string | null; dirty: boolean }
 
 const UNDO_CAP = 200;
-const CROP_COALESCE_MS = 800;
+/** Consecutive coalescible edits with the same key within this window merge into one undo entry. */
+const COALESCE_MS = 800;
 
 let project: Project = defaultProject();
 let ui: UIState = { selected: -1, cropMode: false, projectPath: null, dirty: false };
@@ -15,7 +16,8 @@ let redoStack: Project[] = [];
 let layoutCache: { project: Project; layout: LayoutResult } | null = null;
 let nextAssetId = 1;
 let nextItemId = 1;
-let lastCrop: { itemId: string; t: number } | null = null;
+/** Key + time of the last coalescible edit (e.g. 'crop:i3', 'arrange:gap'); null after any other change. */
+let lastEdit: { key: string; t: number } | null = null;
 const listeners = new Set<() => void>();
 
 let now: () => number = () => Date.now();
@@ -49,7 +51,7 @@ export function undo(): void {
   if (!prev) return;
   redoStack.push(project);
   project = prev;
-  lastCrop = null;
+  lastEdit = null;
   ui = { ...ui, dirty: true };
   clampSelection();
   emit();
@@ -60,22 +62,30 @@ export function redo(): void {
   undoStack.push(project);
   if (undoStack.length > UNDO_CAP) undoStack.shift();
   project = next;
-  lastCrop = null;
+  lastEdit = null;
   ui = { ...ui, dirty: true };
   clampSelection();
   emit();
 }
 
 /** Run an undoable mutation on a fresh clone of the project. */
-function commit(mutate: (p: Project) => number | void, opts: { coalesce?: boolean } = {}): void {
+/**
+ * Run an undoable mutation on a fresh clone of the project.
+ * With `coalesceKey`, a call that follows another call with the same key within COALESCE_MS
+ * (and with no other undoable change in between) amends the previous undo entry instead of adding one.
+ */
+function commit(mutate: (p: Project) => number | void, coalesceKey?: string): void {
   const before = project;
   const next = structuredClone(project) as Project;
   const sel = mutate(next);
-  if (!opts.coalesce) {
+  const t = now();
+  const merge = coalesceKey !== undefined && !!lastEdit && lastEdit.key === coalesceKey
+    && t - lastEdit.t < COALESCE_MS && undoStack.length > 0;
+  if (!merge) {
     undoStack.push(before);
     if (undoStack.length > UNDO_CAP) undoStack.shift();
-    lastCrop = null;
   }
+  lastEdit = coalesceKey !== undefined ? { key: coalesceKey, t } : null;
   redoStack = [];
   project = next;
   ui = { ...ui, dirty: true };
@@ -185,12 +195,18 @@ export const actions = {
     });
   },
 
-  setArrange(patch: Partial<Project['arrange']>): void {
-    commit((p) => { p.arrange = { ...p.arrange, ...patch }; });
+  /**
+   * `coalesce` (optional): `true` merges consecutive calls changing the same field(s) within 800 ms
+   * into one undo entry (key derived from the patch keys, e.g. 'arrange:gap'); a string uses that
+   * explicit key. Use for live numeric/colour inputs so one edit = one undo step.
+   */
+  setArrange(patch: Partial<Project['arrange']>, coalesce?: boolean | string): void {
+    commit((p) => { p.arrange = { ...p.arrange, ...patch }; }, coalesceKey('arrange', patch, coalesce));
   },
 
-  setFrame(patch: Partial<Project['frame']>): void {
-    commit((p) => { p.frame = { ...p.frame, ...patch }; });
+  /** `coalesce`: same semantics as in setArrange (derived key e.g. 'frame:shape'). */
+  setFrame(patch: Partial<Project['frame']>, coalesce?: boolean | string): void {
+    commit((p) => { p.frame = { ...p.frame, ...patch }; }, coalesceKey('frame', patch, coalesce));
   },
 
   setExport(patch: Partial<Project['export']>): void {
@@ -201,10 +217,7 @@ export const actions = {
   setCrop(i: number, crop: Partial<Crop>): void {
     const it = project.items[i];
     if (!it) return;
-    const t = now();
-    const coalesce = !!lastCrop && lastCrop.itemId === it.id && t - lastCrop.t < CROP_COALESCE_MS && undoStack.length > 0;
-    commit((p) => { p.items[i].crop = { ...p.items[i].crop, ...crop }; }, { coalesce });
-    lastCrop = { itemId: it.id, t };
+    commit((p) => { p.items[i].crop = { ...p.items[i].crop, ...crop }; }, `crop:${it.id}`);
   },
 
   select(i: number): void {
@@ -235,12 +248,17 @@ export const actions = {
   },
 };
 
+function coalesceKey(scope: string, patch: object, c: boolean | string | undefined): string | undefined {
+  if (typeof c === 'string') return c;
+  return c ? `${scope}:${Object.keys(patch).sort().join(',')}` : undefined;
+}
+
 function resetState(p: Project, path: string | null): void {
   project = p;
   ui = { selected: -1, cropMode: false, projectPath: path, dirty: false };
   undoStack = [];
   redoStack = [];
-  lastCrop = null;
+  lastEdit = null;
   layoutCache = null;
   nextAssetId = Math.max(nextAssetId, 1 + Math.max(0, ...p.assets.map((a) => idNum(a.id, 'a'))));
   nextItemId = Math.max(nextItemId, 1 + Math.max(0, ...p.items.map((it) => idNum(it.id, 'i'))));

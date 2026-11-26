@@ -116,6 +116,18 @@ async function openProject() {
   }
 }
 
+async function newProject() {
+  try {
+    if (getUI().dirty && !(await confirmDiscard('The current collage has unsaved changes. Discard them and start a new project?'))) return;
+    actions.newProject();   // emits -> subscriber prunes previews of the now-gone assets
+    prunePreviews();        // (explicit, in case nothing was subscribed yet)
+    message('New project');
+    canvas?.fitView();
+  } catch (e) {
+    message(`New project failed: ${errText(e)}`, { error: true });
+  }
+}
+
 // ---------- export ----------
 let exporting = false;
 async function exportImage() {
@@ -152,6 +164,7 @@ onExportProgress((done, total) => { if (exporting) message(`Exporting… ${done}
 
 // ---------- chrome ----------
 const toolbar = createToolbar($('toolbar'), {
+  newProject: () => void newProject(),
   addPhotos: () => void addPhotos(),
   shuffle: () => actions.shuffle(),
   open: () => void openProject(),
@@ -225,7 +238,8 @@ window.addEventListener('keydown', e => {
   const typing = isTyping(e.target);
   if (mod && !e.altKey) {
     let handled = true;
-    if (k === 'i') void addPhotos();
+    if (k === 'n' && !e.shiftKey) void newProject();
+    else if (k === 'i') void addPhotos();
     else if (k === 'o') void openProject();
     else if (k === 's') void save(e.shiftKey);
     else if (k === 'e') void exportImage();

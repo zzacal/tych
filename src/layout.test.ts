@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeLayout } from './layout';
+import { computeLayout, optimalPartitions, partitionRows, OPTIMAL_PARTITION_MAX } from './layout';
 import { DOC_WIDTH, defaultCrop, defaultProject } from './model';
 import type { Asset, Project, Template } from './model';
 
@@ -16,8 +16,8 @@ function makeProject(dims: [number, number][], patch: (p: Project) => void = () 
 
 const mixed: [number, number][] = [[4000, 3000], [3000, 4000], [1920, 1080], [1000, 1000], [6000, 4000], [2000, 3000], [5000, 2000]];
 
-function rowsOf(cells: { y: number; x: number; w: number; h: number }[]) {
-  const rows = new Map<number, typeof cells>();
+function rowsOf<T extends { y: number; x: number; w: number; h: number }>(cells: T[]): T[][] {
+  const rows = new Map<number, T[]>();
   for (const c of cells) {
     const key = Math.round(c.y * 1e4) / 1e4;
     rows.set(key, [...(rows.get(key) ?? []), c]);
@@ -179,5 +179,93 @@ describe('computeLayout grid', () => {
     const LQ = computeLayout(q);
     expect(LQ.height).toBeCloseTo(W / (4 / 3), 9);
     expect(LQ.cells.map((x) => x.itemIndex)).toEqual([0, -1, -1]);
+  });
+});
+
+describe('auto row partition', () => {
+  // aspects [4/3, 2/3, 2, 1, 3/2, 3/4]
+  const six: [number, number][] = [[4000, 3000], [2000, 3000], [4000, 2000], [3000, 3000], [3000, 2000], [3000, 4000]];
+
+  it('6-photo square fill: no single-photo row and only mild vertical stretch', () => {
+    const p = makeProject(six, (q) => { q.frame = { shape: 1, fit: 'fill' }; });
+    const L = computeLayout(p);
+    const { margin, gap } = p.arrange;
+    const rows = rowsOf(L.cells);
+    expect(rows.map((r) => r.length)).toEqual([2, 2, 2]);
+    for (const r of rows) expect(r.length).toBeGreaterThan(1);
+    expect(L.cells.map((c) => c.itemIndex)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(L.height).toBeCloseTo(W, 9);
+    // vy = displayed / natural row height (natural: row spans inner width at true aspects)
+    const iw = W - 2 * margin;
+    const nat = rows.reduce((s, r) => {
+      const asum = r.reduce((t, c) => t + p.assets[c.itemIndex].width / p.assets[c.itemIndex].height, 0);
+      return s + (iw - gap * (r.length - 1)) / asum;
+    }, 0);
+    const fixedPart = 2 * margin + gap * (rows.length - 1);
+    const vy = (W - fixedPart) / nat;
+    // Best achievable with justified rows for this input is vy ~0.783 (k=3, rows of 2);
+    // the old greedy split ([3],[1],[2]) gave a lone full-width square and vy ~0.6.
+    expect(vy).toBeGreaterThan(0.75);
+    expect(vy).toBeLessThan(1.25);
+    for (const r of rows) expect(Math.abs(r[0].h / ((iw - gap * (r.length - 1)) / r.reduce((t, c) => t + p.assets[c.itemIndex].width / p.assets[c.itemIndex].height, 0)) - vy)).toBeLessThan(1e-9);
+  });
+
+  it('partitions are contiguous, in order, non-empty, each item exactly once, with k rows', () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    for (const n of [1, 2, 5, 13, 40]) {
+      const as = Array.from({ length: n }, () => 0.4 + rnd() * 2.5);
+      const parts = optimalPartitions(as);
+      expect(parts).toHaveLength(n + 1);
+      for (let k = 1; k <= n; k++) {
+        const rows = parts[k];
+        expect(rows).toHaveLength(k);
+        for (const r of rows) expect(r.length).toBeGreaterThan(0);
+        expect(rows.flat()).toEqual([...Array(n).keys()]);
+      }
+      // k = n: one item per row
+      expect(parts[n].every((r) => r.length === 1)).toBe(true);
+    }
+  });
+
+  it('partition is optimal (matches brute force) for small n', () => {
+    const as = [4 / 3, 2 / 3, 2, 1, 1.5, 0.75, 1.78];
+    const n = as.length;
+    const total = as.reduce((a, b) => a + b, 0);
+    const cost = (rows: number[][], k: number) => rows.reduce((s, r) => s + (r.reduce((t, i) => t + as[i], 0) - total / k) ** 2, 0);
+    const parts = optimalPartitions(as);
+    for (let k = 1; k <= n; k++) {
+      let best = Infinity;
+      for (let mask = 0; mask < 1 << (n - 1); mask++) {
+        let bits = 0; for (let b = mask; b; b &= b - 1) bits++;
+        if (bits !== k - 1) continue;
+        const rows: number[][] = [[0]];
+        for (let i = 1; i < n; i++) (mask & (1 << (i - 1)) ? rows.push([i]) : rows[rows.length - 1].push(i));
+        best = Math.min(best, cost(rows, k));
+      }
+      expect(cost(parts[k], k)).toBeCloseTo(best, 9);
+    }
+  });
+
+  it('large n falls back to greedy and stays valid', () => {
+    const n = OPTIMAL_PARTITION_MAX + 50;
+    const as = Array.from({ length: n }, (_, i) => 0.5 + (i % 7) * 0.3);
+    const parts = partitionRows(as);
+    for (const k of [1, 10, n]) {
+      expect(parts[k]).toHaveLength(k);
+      expect(parts[k].flat()).toEqual([...Array(n).keys()]);
+    }
+  });
+
+  it('200 items lay out in under 200 ms', () => {
+    const dims: [number, number][] = Array.from({ length: 200 }, (_, i) => mixed[i % mixed.length]);
+    for (const frame of [{ shape: 'free', fit: 'fill' }, { shape: 1, fit: 'fill' }] as const) {
+      const p = makeProject(dims, (q) => { q.frame = { ...frame } as Project['frame']; });
+      const t0 = performance.now();
+      const L = computeLayout(p);
+      const dt = performance.now() - t0;
+      expect(L.cells).toHaveLength(200);
+      expect(dt).toBeLessThan(200);
+    }
   });
 });

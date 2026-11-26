@@ -22,8 +22,11 @@ function fixedShape(project: Project): number | null {
   return typeof s === 'number' && s > 0 && Number.isFinite(s) ? s : null;
 }
 
-/** Split photos (in order) into k rows; each row's height makes it span the inner width exactly. */
-function justifiedRows(as: number[], k: number, margin: number, gap: number): Row[] {
+/** Largest item count for which the optimal (DP) partition is used; above this, fall back to greedy. */
+export const OPTIMAL_PARTITION_MAX = 200;
+
+/** Greedy in-order split into k rows (fallback for very large n). */
+function greedyPartition(as: number[], k: number): number[][] {
   const total = as.reduce((a, b) => a + b, 0);
   const target = total / k;
   const rows: number[][] = [];
@@ -40,6 +43,72 @@ function justifiedRows(as: number[], k: number, margin: number, gap: number): Ro
     }
   });
   if (cur.length) rows.push(cur);
+  return rows;
+}
+
+/**
+ * Optimal ordered (linear) partitions for every row count k = 1..kMax.
+ * Minimises sum over rows of (rowAspectSum - total/k)^2. Since the row sums always add up to
+ * `total`, that equals sum(rowSum^2) - total^2/k, so a single DP minimising sum(rowSum^2)
+ * serves all k at once: O(kMax * n^2).
+ * Returns partitions[k] (index 0 unused), each a list of contiguous, in-order index rows.
+ */
+export function optimalPartitions(as: number[], kMax: number = as.length): number[][][] {
+  const n = as.length;
+  kMax = Math.max(0, Math.min(kMax, n));
+  const pre = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) pre[i + 1] = pre[i] + as[i];
+  // dp[k][j]: min cost splitting the first j items into k rows; par[k][j]: start of last row.
+  const dp: Float64Array[] = [];
+  const par: Int32Array[] = [];
+  dp[0] = new Float64Array(n + 1).fill(Infinity);
+  dp[0][0] = 0;
+  par[0] = new Int32Array(n + 1);
+  for (let k = 1; k <= kMax; k++) {
+    const prev = dp[k - 1];
+    const cur = new Float64Array(n + 1).fill(Infinity);
+    const pk = new Int32Array(n + 1).fill(-1);
+    for (let j = k; j <= n; j++) {
+      let best = Infinity, bi = -1;
+      for (let i = k - 1; i < j; i++) {
+        const pv = prev[i];
+        if (pv === Infinity) continue;
+        const sgm = pre[j] - pre[i];
+        const c = pv + sgm * sgm;
+        if (c < best) { best = c; bi = i; }
+      }
+      cur[j] = best;
+      pk[j] = bi;
+    }
+    dp[k] = cur;
+    par[k] = pk;
+  }
+  const out: number[][][] = [[]];
+  for (let k = 1; k <= kMax; k++) {
+    const rows: number[][] = [];
+    let j = n;
+    for (let kk = k; kk >= 1; kk--) {
+      const i = par[kk][j];
+      const row: number[] = [];
+      for (let t = i; t < j; t++) row.push(t);
+      rows.push(row);
+      j = i;
+    }
+    out.push(rows.reverse());
+  }
+  return out;
+}
+
+/** In-order partitions of the photos for k = 1..n (optimal for n <= OPTIMAL_PARTITION_MAX, greedy above). */
+export function partitionRows(as: number[]): number[][][] {
+  if (as.length <= OPTIMAL_PARTITION_MAX) return optimalPartitions(as);
+  const out: number[][][] = [[]];
+  for (let k = 1; k <= as.length; k++) out.push(greedyPartition(as, k));
+  return out;
+}
+
+/** Row heights that make each row span the inner width exactly. */
+function justify(as: number[], rows: number[][], margin: number, gap: number): Row[] {
   const iw = W - 2 * margin;
   return rows.map((r) => ({ idx: r, h: (iw - gap * (r.length - 1)) / r.reduce((s, i) => s + as[i], 0) }));
 }
@@ -56,8 +125,9 @@ function layoutAuto(project: Project): LayoutResult {
   if (!n) return { width: W, height: fixed ? W / fixed : (W * 3) / 4, cells: [], overflow: 0 };
   const goal = fixed ? W / fixed : W / (4 / 3);
   let best: { rows: Row[]; d: number } | null = null;
+  const parts = partitionRows(as);
   for (let k = 1; k <= n; k++) {
-    const rows = justifiedRows(as, k, margin, gap);
+    const rows = justify(as, parts[k], margin, gap);
     const d = Math.abs(Math.log(rowsHeight(rows, margin, gap) / goal));
     if (!best || d < best.d) best = { rows, d };
   }

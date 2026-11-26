@@ -187,6 +187,74 @@ describe('undo / redo', () => {
     expect(getProject().items[0].crop.zoom).toBe(5);
   });
 
+  it('setArrange/setFrame coalesce same-field edits within 800ms when asked', () => {
+    let t = 1000;
+    __setNow(() => t);
+    add(1);
+    const gap0 = getProject().arrange.gap;
+    const margin0 = getProject().arrange.margin;
+    // typing "1", "12", "120" into Gap => one undo entry
+    for (const g of [1, 12, 120]) { actions.setArrange({ gap: g }, true); t += 300; }
+    expect(getProject().arrange.gap).toBe(120);
+    undo();
+    expect(getProject().arrange.gap).toBe(gap0);
+    expect(getProject().items).toHaveLength(1); // addAssets entry still there
+    redo();
+    expect(getProject().arrange.gap).toBe(120);
+    // a different field starts a new entry
+    actions.setArrange({ margin: 7 }, true);
+    t += 100;
+    actions.setArrange({ margin: 8 }, true);
+    undo();
+    expect(getProject().arrange).toMatchObject({ gap: 120, margin: margin0 });
+    // window expiry splits entries
+    actions.setArrange({ margin: 9 }, true);
+    t += 900;
+    actions.setArrange({ margin: 10 }, true);
+    undo();
+    expect(getProject().arrange.margin).toBe(9);
+    // without the flag each call is its own entry (backward compatible)
+    actions.setArrange({ gap: 1 });
+    t += 10;
+    actions.setArrange({ gap: 2 });
+    undo();
+    expect(getProject().arrange.gap).toBe(1);
+  });
+
+  it('coalescing is broken by other undoable actions and by undo; explicit keys work', () => {
+    let t = 1000;
+    __setNow(() => t);
+    add(1, 2);
+    actions.setArrange({ background: '#111111' }, 'arrange:bg');
+    t += 50;
+    actions.swap(0, 1);
+    t += 50;
+    actions.setArrange({ background: '#222222' }, 'arrange:bg');
+    undo();
+    expect(getProject().arrange.background).toBe('#111111');
+    expect(itemAssets()).toEqual(['a2', 'a1']);
+    // after undo the next edit gets its own entry
+    actions.setArrange({ background: '#333333' }, 'arrange:bg');
+    t += 50;
+    actions.setArrange({ background: '#444444' }, 'arrange:bg');
+    undo();
+    expect(getProject().arrange.background).toBe('#111111');
+    redo();
+    expect(getProject().arrange.background).toBe('#444444');
+    expect(canRedo()).toBe(false);
+    undo();
+    // setFrame shares the mechanism; crop and arrange keys don't merge with each other
+    actions.setFrame({ shape: 1 }, true);
+    t += 50;
+    actions.setFrame({ shape: 2 }, true);
+    t += 50;
+    actions.setCrop(0, { zoom: 2 });
+    undo();
+    expect(getProject().frame.shape).toBe(2);
+    undo();
+    expect(getProject().frame.shape).toBe('free');
+  });
+
   it('setExport is not undoable', () => {
     add(1);
     undo();

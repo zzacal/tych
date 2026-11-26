@@ -78,10 +78,13 @@ export function createInspector(el: HTMLElement) {
       const v = inp.valueAsNumber;
       if (Number.isFinite(v) && v >= 0) fn(Math.round(v));
     });
-  num(gap, v => { if (v !== getProject().arrange.gap) actions.setArrange({ gap: v }); });
-  num(margin, v => { if (v !== getProject().arrange.margin) actions.setArrange({ margin: v }); });
-  // 'change' (picker closed) rather than 'input' so one colour pick = one undo entry
-  bg.addEventListener('change', () => actions.setArrange({ background: bg.value }));
+  // Live edits pass coalesce=true: consecutive keystrokes / spinner steps / colour drags on the same
+  // field within 800 ms merge into one undo entry (store key e.g. 'arrange:gap').
+  num(gap, v => { if (v !== getProject().arrange.gap) actions.setArrange({ gap: v }, true); });
+  num(margin, v => { if (v !== getProject().arrange.margin) actions.setArrange({ margin: v }, true); });
+  const setBg = () => { if (bg.value !== getProject().arrange.background) actions.setArrange({ background: bg.value }, true); };
+  bg.addEventListener('input', setBg);   // live preview while the picker is open
+  bg.addEventListener('change', setBg);  // final value (no-op if 'input' already applied it)
   shape.addEventListener('change', () => actions.setFrame({ shape: shape.value === 'free' ? 'free' : Number(shape.value) }));
   fit.addEventListener('change', () => actions.setFrame({ fit: fit.value as FitMode }));
   long.addEventListener('change', () => actions.setExport({ longEdge: Number(long.value) }));
