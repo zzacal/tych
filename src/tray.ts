@@ -1,17 +1,28 @@
-// Left photo tray: every imported asset. Click toggles include; pointer-drag onto the canvas inserts.
+// Left photo tray: every imported asset. Click adds one more instance of the photo at the canvas centre;
+// pointer-drag onto the canvas places it at the drop point; Alt+drop onto a photo replaces that photo.
 // Uses pointer events, NOT HTML5 drag-and-drop (Tauri's native file-drop handler disables it on Windows).
-import { actions, getProject, subscribe } from './store';
+import { actions, getItem, getProject, subscribe } from './store';
 import { previewUrl } from './api';
-import type { Asset } from './model';
+import { DOC_WIDTH, type Asset } from './model';
 
 export interface TrayDropTarget {
-  hitTest(clientX: number, clientY: number): number;
+  clientToDoc(clientX: number, clientY: number): { x: number; y: number };
+  hitTest(clientX: number, clientY: number): string | null;
   setDropHighlight(clientX: number | null, clientY?: number): void;
+}
+
+export interface TrayOptions {
+  stage: HTMLElement;
+  canvas: () => TrayDropTarget | null;
+  relink(assetId: string): void;
+  remove(assetId: string): void;
 }
 
 const DRAG_THRESHOLD = 4;
 
-export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: () => TrayDropTarget | null }) {
+interface Thumb { el: HTMLDivElement; img: HTMLImageElement; badge: HTMLSpanElement; name: HTMLDivElement; url?: string; path: string; missing: boolean }
+
+export function createTray(el: HTMLElement, opts: TrayOptions) {
   el.textContent = '';
   const title = document.createElement('h2');
   const list = document.createElement('div');
@@ -20,36 +31,38 @@ export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: 
   hint.className = 'hint';
   el.append(title, list, hint);
 
-  const thumbs = new Map<string, { el: HTMLDivElement; img: HTMLImageElement; url?: string; path: string }>();
+  const thumbs = new Map<string, Thumb>();
 
   function overStage(x: number, y: number) {
     const r = opts.stage.getBoundingClientRect();
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
   }
 
-  function drop(assetId: string, x: number, y: number) {
+  function drop(assetId: string, x: number, y: number, alt: boolean) {
     const cv = opts.canvas();
     if (!cv || !overStage(x, y)) return;
-    const p = getProject();
-    const hit = cv.hitTest(x, y);
-    const included = p.items.some(it => it.assetId === assetId);
-    let index: number;
-    if (hit >= 0) index = hit;
-    else if (hit <= -2) index = -(hit + 2);
-    else index = included ? p.items.length - 1 : p.items.length; // over canvas, not on a cell: append
-    actions.insertAt(assetId, index);
+    if (alt) {
+      const hit = cv.hitTest(x, y);
+      const it = hit ? getItem(hit) : undefined;
+      if (it && it.kind === 'photo') { actions.replacePhoto(it.id, assetId); actions.select([it.id]); return; }
+    }
+    const p = cv.clientToDoc(x, y);
+    actions.placeAsset(assetId, p.x, p.y);
   }
 
-  function attachPointer(div: HTMLDivElement, assetId: string, img: HTMLImageElement) {
+  function attachPointer(t: Thumb, assetId: string) {
+    const div = t.el;
     div.addEventListener('pointerdown', down => {
       if (down.button !== 0) return;
+      if ((down.target as HTMLElement).closest('.remove')) return;
       down.preventDefault();
       div.setPointerCapture(down.pointerId);
       let ghost: HTMLImageElement | HTMLDivElement | null = null;
       const move = (e: PointerEvent) => {
         if (!ghost) {
+          if (t.missing) return;
           if (Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < DRAG_THRESHOLD) return;
-          if (img.src) { const g = document.createElement('img'); g.src = img.src; ghost = g; }
+          if (t.img.src) { const g = document.createElement('img'); g.src = t.img.src; ghost = g; }
           else ghost = document.createElement('div');
           ghost.className = 'ghost';
           document.body.appendChild(ghost);
@@ -57,8 +70,8 @@ export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: 
         }
         ghost.style.left = e.clientX + 'px';
         ghost.style.top = e.clientY + 'px';
-        const cv = opts.canvas();
-        if (cv) cv.setDropHighlight(overStage(e.clientX, e.clientY) ? e.clientX : null, e.clientY);
+        ghost.classList.toggle('replace', e.altKey);
+        opts.canvas()?.setDropHighlight(overStage(e.clientX, e.clientY) ? e.clientX : null, e.clientY);
       };
       const end = (e: PointerEvent, cancelled: boolean) => {
         div.removeEventListener('pointermove', move);
@@ -69,9 +82,10 @@ export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: 
           ghost.remove();
           document.body.classList.remove('tray-dragging');
           opts.canvas()?.setDropHighlight(null);
-          if (!cancelled) drop(assetId, e.clientX, e.clientY);
+          if (!cancelled) drop(assetId, e.clientX, e.clientY, e.altKey);
         } else if (!cancelled) {
-          actions.toggleInclude(assetId); // plain click
+          if (t.missing) opts.relink(assetId);
+          else actions.placeAsset(assetId, DOC_WIDTH / 2, getProject().canvas.height / 2);
         }
       };
       const up = (e: PointerEvent) => end(e, false);
@@ -80,9 +94,21 @@ export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: 
       div.addEventListener('pointerup', up);
       div.addEventListener('pointercancel', cancel);
     });
+    div.addEventListener('contextmenu', e => { e.preventDefault(); opts.remove(assetId); });
   }
 
-  function makeThumb(a: Asset) {
+  function loadThumb(t: Thumb, a: Asset) {
+    t.path = a.path;
+    if (a.missing) return;
+    previewUrl(a.path, 256).then(url => {
+      if (thumbs.get(a.id) !== t || t.path !== a.path) { URL.revokeObjectURL(url); return; }
+      if (t.url) URL.revokeObjectURL(t.url);
+      t.url = url;
+      t.img.src = url;
+    }).catch(() => { t.el.classList.add('missing'); });
+  }
+
+  function makeThumb(a: Asset): Thumb {
     const div = document.createElement('div');
     div.className = 'thumb';
     div.dataset.assetId = a.id;
@@ -91,27 +117,28 @@ export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: 
     img.draggable = false;
     const name = document.createElement('div');
     name.className = 'name';
-    name.textContent = a.name;
-    div.append(img, name);
-    const t = { el: div, img, path: a.path } as { el: HTMLDivElement; img: HTMLImageElement; url?: string; path: string };
-    if (!a.missing) {
-      previewUrl(a.path, 256).then(url => {
-        if (thumbs.get(a.id) !== t) { URL.revokeObjectURL(url); return; }
-        t.url = url;
-        img.src = url;
-      }).catch(() => { div.classList.add('missing'); });
-    }
-    attachPointer(div, a.id, img);
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'remove';
+    rm.textContent = '×';
+    rm.title = 'Remove from tray';
+    rm.addEventListener('click', e => { e.stopPropagation(); opts.remove(a.id); });
+    div.append(img, name, badge, rm);
+    const t: Thumb = { el: div, img, badge, name, path: a.path, missing: !!a.missing };
+    attachPointer(t, a.id);
+    loadThumb(t, a);
     return t;
   }
 
   function render() {
     const p = getProject();
-    const used = new Set(p.items.map(it => it.assetId));
+    const uses = new Map<string, number>();
+    for (const it of p.items) if (it.assetId) uses.set(it.assetId, (uses.get(it.assetId) ?? 0) + 1);
     const ids = new Set(p.assets.map(a => a.id));
     for (const [id, t] of thumbs) {
-      const a = p.assets.find(x => x.id === id);
-      if (!ids.has(id) || !a || a.path !== t.path) {
+      if (!ids.has(id)) {
         if (t.url) URL.revokeObjectURL(t.url);
         t.el.remove();
         thumbs.delete(id);
@@ -120,13 +147,25 @@ export function createTray(el: HTMLElement, opts: { stage: HTMLElement; canvas: 
     p.assets.forEach((a, i) => {
       let t = thumbs.get(a.id);
       if (!t) { t = makeThumb(a); thumbs.set(a.id, t); }
+      else if (t.path !== a.path || t.missing !== !!a.missing) {
+        t.missing = !!a.missing;
+        if (a.missing) { t.img.removeAttribute('src'); }
+        loadThumb(t, a);
+      }
+      t.missing = !!a.missing;
       if (list.children[i] !== t.el) list.insertBefore(t.el, list.children[i] ?? null);
-      t.el.classList.toggle('used', used.has(a.id));
+      const n = uses.get(a.id) ?? 0;
+      t.badge.textContent = n ? String(n) : '';
+      t.badge.hidden = n === 0;
+      t.el.classList.toggle('used', n > 0);
       t.el.classList.toggle('missing', !!a.missing);
-      t.el.title = `${a.name}${a.missing ? ' — file not found' : ''}\n${a.width}×${a.height} · click to ${used.has(a.id) ? 'leave out' : 'include'}, drag onto the canvas to place`;
+      t.name.textContent = a.missing ? `Relink… ${a.name}` : a.name;
+      t.el.title = a.missing
+        ? `${a.name} — file not found. Click to relink.\n${a.path}`
+        : `${a.name} · ${a.width}×${a.height}\nUsed ${n}×. Click to add to the canvas, drag to place, Alt+drop onto a photo to replace it. Right-click to remove.`;
     });
-    title.textContent = p.assets.length ? `Photos (${used.size}/${p.assets.length})` : 'Photos';
-    hint.textContent = p.assets.length ? 'Click = include / exclude · drag onto the collage to place'
+    title.textContent = p.assets.length ? `Photos (${p.assets.length})` : 'Photos';
+    hint.textContent = p.assets.length ? 'Click adds · drag places · Alt+drop replaces'
       : 'Add photos or drop files anywhere on the window.';
   }
   subscribe(render);

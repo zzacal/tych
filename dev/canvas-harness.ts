@@ -1,7 +1,8 @@
-// Dev-only harness for src/canvas.ts. Open /dev/canvas-harness.html on the Vite dev server.
+// Dev-only harness for src/canvas.ts (v2 freeform). Open /dev/canvas-harness.html on the Vite dev server.
+// Uses the real store + render; images are generated on a 2D canvas, asset dims are fake (10x preview).
 import { createCanvas } from '../src/canvas';
 import * as store from '../src/store';
-import { actions, getLayout, getProject, getUI, subscribe } from '../src/store';
+import { actions, getAsset, getItem, getProject, getUI, subscribe } from '../src/store';
 
 const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#42d4f4', '#f032e6', '#bfef45', '#469990', '#9a6324'];
 const SIZES: [number, number][] = [[400, 300], [300, 400], [400, 400], [480, 270], [300, 450], [400, 300]];
@@ -34,35 +35,39 @@ function addPhotos(n: number, missing = false) {
     // asset dims deliberately 10x the preview size: only aspect matters
     list.push({ path, name: `photo${i + 1}.png`, width: w * 10, height: h * 10, ...(missing ? { missing: true } : {}) });
   }
-  actions.addAssets(list);
+  return actions.addAssets(list);
 }
 
 const requests: string[] = [];
-const pending = new Set<string>();
 const container = document.getElementById('stage')!;
 const canvas = createCanvas(container, {
   getImage(assetId) {
-    if (pending.has(assetId)) return undefined;
-    const a = getProject().assets.find(x => x.id === assetId);
+    const a = getAsset(assetId);
     return a ? images.get(a.path) : undefined;
   },
+  getAsset: (id) => getAsset(id),
   requestImage(assetId) { requests.push(assetId); },
 });
 
 const log = document.getElementById('log')!;
 subscribe(() => {
   const ui = getUI();
-  log.textContent = `items=${getProject().items.map(i => i.assetId).join(',')} sel=${ui.selected} crop=${ui.cropMode}`;
+  log.textContent = `items=${getProject().items.length} sel=[${ui.selection.join(',')}] crop=${ui.cropItem} edit=${ui.editingText}`;
 });
 
 document.getElementById('fit')!.onclick = () => canvas.fitView();
-document.getElementById('grid')!.onclick = () => actions.setArrange({ mode: 'grid', template: '3x3' });
-document.getElementById('auto')!.onclick = () => actions.setArrange({ mode: 'auto' });
+document.getElementById('z100')!.onclick = () => canvas.zoomTo100();
 document.getElementById('add')!.onclick = () => addPhotos(1);
 document.getElementById('missing')!.onclick = () => addPhotos(1, true);
+document.getElementById('text')!.onclick = () => actions.addText();
+document.getElementById('rect')!.onclick = () => actions.addShape('rect');
+document.getElementById('ell')!.onclick = () => actions.addShape('ellipse');
+document.getElementById('undo')!.onclick = () => store.undo();
 document.getElementById('clear')!.onclick = () => actions.newProject();
 
 const params = new URLSearchParams(location.search);
-addPhotos(+(params.get('n') ?? 6));
+const n = +(params.get('n') ?? 4);
+if (n > 0) addPhotos(n);
+actions.select([]);
 
-(window as unknown as { __h: unknown }).__h = { actions, getProject, getUI, getLayout, store, canvas, requests, pending, images, addPhotos, container };
+(window as unknown as { __h: unknown }).__h = { actions, store, getProject, getUI, getItem, getAsset, canvas, requests, images, addPhotos, container };

@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>tych render harness</title>
+  <style>
+    html, body { margin: 0; font: 13px system-ui, sans-serif; background: #ddd; }
+    #bar { padding: 6px; display: flex; gap: 6px; align-items: center; border-bottom: 1px solid #aaa; background: #f4f4f4; }
+    #stage { width: 1400px; height: 1000px; }
+    #out { display: flex; gap: 12px; padding: 8px; align-items: flex-start; }
+    #out img { background: repeating-conic-gradient(#ccc 0 25%, #fff 0 50%) 0 0 / 16px 16px; border: 1px solid #888; }
+    #log { font-family: monospace; white-space: pre; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <button id="raster">Rasterize rotated text + shape</button>
+    <button id="perf">Perf: 50 photos</button>
+    <button id="grid">Back to grid</button>
+    <span id="log"></span>
+  </div>
+  <div id="stage"></div>
+  <div id="out"></div>
+  <script type="module" src="./render-harness.ts"></script>
+</body>
+</html>

@@ -1,9 +1,10 @@
 // Hides the difference between running inside Tauri and in a plain browser (mock mode).
-import { open, save, ask } from '@tauri-apps/plugin-dialog';
+import { open, save, ask, message } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { registerFiles, onMockExportProgress, savedProjectNames } from './mock';
+import type { ExportFormat } from './model';
 
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -11,11 +12,11 @@ const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff'];
 const PROJECT_FILTER = [{ name: 'tych project', extensions: ['tych.json', 'json'] }];
 
 /** Browser: open a hidden <input type=file>, register chosen Files with the mock. */
-function browserPickFiles(): Promise<File[]> {
+function browserPickFiles(multiple: boolean): Promise<File[]> {
   return new Promise(resolve => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.multiple = true;
+    input.multiple = multiple;
     input.accept = 'image/*,' + IMAGE_EXTS.map(e => '.' + e).join(',');
     input.hidden = true;
     let done = false;
@@ -27,13 +28,14 @@ function browserPickFiles(): Promise<File[]> {
   });
 }
 
-export async function pickImages(): Promise<string[]> {
+/** Pick image files; returns paths (browser: mock paths). `multiple=false` for relink / replace. */
+export async function pickImages(multiple = true): Promise<string[]> {
   if (isTauri) {
-    const r = await open({ multiple: true, directory: false, filters: [{ name: 'Images', extensions: IMAGE_EXTS }] });
+    const r = await open({ multiple, directory: false, filters: [{ name: 'Images', extensions: IMAGE_EXTS }] });
     if (r == null) return [];
     return Array.isArray(r) ? r : [r];
   }
-  return registerFiles(await browserPickFiles());
+  return registerFiles(await browserPickFiles(multiple));
 }
 
 export async function pickProjectOpen(): Promise<string | null> {
@@ -59,29 +61,80 @@ export async function pickProjectSave(): Promise<string | null> {
   return /\.json$/i.test(n) ? n : n + '.tych.json';
 }
 
-export async function pickExportPath(format: 'png' | 'jpeg'): Promise<string | null> {
-  const ext = format === 'png' ? 'png' : 'jpg';
+const FORMAT_EXT: Record<ExportFormat, { ext: string; name: string; exts: string[] }> = {
+  png: { ext: 'png', name: 'PNG image', exts: ['png'] },
+  jpeg: { ext: 'jpg', name: 'JPEG image', exts: ['jpg', 'jpeg'] },
+  webp: { ext: 'webp', name: 'WebP image', exts: ['webp'] },
+};
+
+export async function pickExportPath(format: ExportFormat): Promise<string | null> {
+  const f = FORMAT_EXT[format];
   if (isTauri) {
-    const r = await save({
-      defaultPath: `collage.${ext}`,
-      filters: [format === 'png' ? { name: 'PNG image', extensions: ['png'] } : { name: 'JPEG image', extensions: ['jpg', 'jpeg'] }],
-    });
+    const r = await save({ defaultPath: `collage.${f.ext}`, filters: [{ name: f.name, extensions: f.exts }] });
     if (!r) return null;
-    return /\.(png|jpe?g)$/i.test(r) ? r : `${r}.${ext}`;
+    const hasExt = f.exts.some(e => r.toLowerCase().endsWith('.' + e));
+    return hasExt ? r : `${r}.${f.ext}`;
   }
-  return `collage.${ext}`; // browser: downloaded under this name
+  return `collage.${f.ext}`; // browser: downloaded under this name
 }
 
 /** Ask before throwing away unsaved changes. */
-export async function confirmDiscard(message = 'Discard unsaved changes?'): Promise<boolean> {
-  if (isTauri) return ask(message, { title: 'tych', kind: 'warning', okLabel: 'Discard', cancelLabel: 'Cancel' });
-  return confirm(message);
+export async function confirmDiscard(msg = 'Discard unsaved changes?'): Promise<boolean> {
+  if (isTauri) return ask(msg, { title: 'tych', kind: 'warning', okLabel: 'Discard', cancelLabel: 'Cancel' });
+  return confirm(msg);
 }
 
-export function onFileDrop(cb: (paths: string[]) => void): void {
+/** Yes/No confirmation (e.g. removing a photo that is in use). */
+export async function confirmAction(msg: string, okLabel: string): Promise<boolean> {
+  if (isTauri) return ask(msg, { title: 'tych', kind: 'warning', okLabel, cancelLabel: 'Cancel' });
+  return confirm(msg);
+}
+
+/** Three-way "Save changes before closing?" → save / discard / cancel. */
+export async function askSaveChanges(): Promise<'save' | 'discard' | 'cancel'> {
+  const SAVE = 'Save', DISCARD = "Don't save", CANCEL = 'Cancel';
+  const r = await message('Save changes before closing?', {
+    title: 'tych', kind: 'warning', buttons: { yes: SAVE, no: DISCARD, cancel: CANCEL },
+  });
+  // Custom-button dialogs resolve to the label; older builds resolve to Yes/No/Cancel.
+  if (r === SAVE || r === 'Yes') return 'save';
+  if (r === DISCARD || r === 'No') return 'discard';
+  return 'cancel';
+}
+
+/**
+ * Tauri: intercept the window close; `decide` resolves true to let the window close (then destroy()).
+ * Browser: the native beforeunload prompt is used while `isDirty()`.
+ */
+export function installCloseGuard(isDirty: () => boolean, decide: () => Promise<boolean>): void {
+  if (isTauri) {
+    const win = getCurrentWindow();
+    let busy = false;
+    void win.onCloseRequested(async e => {
+      if (!isDirty()) return;          // not prevented → Tauri destroys the window
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try {
+        if (await decide()) await win.destroy();
+      } finally { busy = false; }
+    });
+    return;
+  }
+  window.addEventListener('beforeunload', e => {
+    if (isDirty()) { e.preventDefault(); e.returnValue = ''; }
+  });
+}
+
+/** Files dropped from the OS. `at` is the drop point in client (CSS) pixels when known. */
+export function onFileDrop(cb: (paths: string[], at: { x: number; y: number } | null) => void): void {
   if (isTauri) {
     void getCurrentWebview().onDragDropEvent(e => {
-      if (e.payload.type === 'drop' && e.payload.paths.length) cb(e.payload.paths);
+      if (e.payload.type === 'drop' && e.payload.paths.length) {
+        const dpr = window.devicePixelRatio || 1;
+        const pos = e.payload.position;
+        cb(e.payload.paths, pos ? { x: pos.x / dpr, y: pos.y / dpr } : null);
+      }
     });
     return;
   }
@@ -91,7 +144,7 @@ export function onFileDrop(cb: (paths: string[]) => void): void {
     const fl = e.dataTransfer?.files;
     if (!fl || !fl.length) return;
     const paths = registerFiles([...fl]);
-    if (paths.length) cb(paths);
+    if (paths.length) cb(paths, { x: e.clientX, y: e.clientY });
   });
 }
 

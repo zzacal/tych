@@ -1,14 +1,29 @@
-//! Full-resolution collage rendering. `render` is pure (no Tauri) and unit-testable.
+//! Full-resolution collage rendering (v2 layer model). `render` is pure (no Tauri) and unit-testable.
+//!
+//! Layers are composited bottom→top over the opaque background:
+//! - `photo`: rendered from the original file (EXIF orientation, flip, crop, adjust, rounded corners, inner border,
+//!   opacity, shadow, rotation about the frame centre).
+//! - `raster`: a PNG pre-rendered by the frontend (text/shapes), alpha-composited axis-aligned.
+//!
+//! Output formats: PNG, JPEG (quality honoured), WebP. WebP is encoded LOSSLESS (the `image` crate only ships a
+//! lossless WebP encoder), so `quality` is ignored for WebP.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use image::{DynamicImage, Rgba, RgbaImage, imageops::FilterType};
+use base64::Engine as _;
+use image::buffer::ConvertBuffer;
+use image::{DynamicImage, Rgba, RgbaImage, RgbImage, imageops::FilterType};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::imaging::open_oriented;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Request / response types (mirror src/api.ts + src/model.ts)
+// ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -18,15 +33,120 @@ pub struct CropSpec {
     pub offset_y: f64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl Default for CropSpec {
+    fn default() -> Self {
+        CropSpec {
+            zoom: 1.0,
+            offset_x: 0.5,
+            offset_y: 0.5,
+        }
+    }
+}
+
+/// Unrotated rect in document units; rotation = degrees CLOCKWISE about the rect centre.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ExportCell {
+pub struct FrameRect {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default)]
+    pub rotation: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Adjust {
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub grayscale: bool,
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
+impl Adjust {
+    /// True when the colour maths is a no-op (flips are geometric and handled separately).
+    pub fn colour_neutral(&self) -> bool {
+        self.brightness == 0.0 && self.contrast == 0.0 && self.saturation == 0.0 && !self.grayscale
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shadow {
+    pub enabled: bool,
+    pub color: String,
+    pub opacity: f64,
+    pub blur: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+}
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow {
+            enabled: false,
+            color: "#000000".into(),
+            opacity: 0.35,
+            blur: 30.0,
+            offset_x: 0.0,
+            offset_y: 12.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Style {
+    pub opacity: f64,
+    pub border_width: f64,
+    pub border_color: String,
+    pub radius: f64,
+    pub shadow: Shadow,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Style {
+            opacity: 1.0,
+            border_width: 0.0,
+            border_color: "#ffffff".into(),
+            radius: 0.0,
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPhoto {
+    pub frame: FrameRect,
     pub path: String,
+    #[serde(default)]
     pub crop: CropSpec,
+    #[serde(default)]
+    pub adjust: Adjust,
+    #[serde(default)]
+    pub style: Style,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRaster {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub png_base64: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExportLayer {
+    Photo(ExportPhoto),
+    Raster(ExportRaster),
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -35,6 +155,8 @@ pub enum ExportFormat {
     Png,
     #[serde(alias = "jpg")]
     Jpeg,
+    /// Lossless; quality is ignored.
+    Webp,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -47,7 +169,7 @@ pub struct ExportRequest {
     pub format: ExportFormat,
     pub quality: u8,
     pub out_path: String,
-    pub cells: Vec<ExportCell>,
+    pub layers: Vec<ExportLayer>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -72,6 +194,10 @@ pub struct Rect {
     pub h: f64,
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Shared maths (same as src/model.ts)
+// ---------------------------------------------------------------------------------------------------------------
+
 /// Same maths as `photoPlacement()` in src/model.ts: rect of the WHOLE image.
 pub fn photo_placement(cell: Rect, img_w: f64, img_h: f64, crop: CropSpec) -> Rect {
     let s = (cell.w / img_w).max(cell.h / img_h) * crop.zoom.max(1.0);
@@ -82,6 +208,28 @@ pub fn photo_placement(cell: Rect, img_w: f64, img_h: f64, crop: CropSpec) -> Re
         w,
         h,
     }
+}
+
+/// Same maths as `applyAdjustPixel()` in src/model.ts. Channels 0..1.
+pub fn apply_adjust_pixel(r: f64, g: f64, b: f64, a: &Adjust) -> [f64; 3] {
+    let (mut r, mut g, mut b) = (r + a.brightness, g + a.brightness, b + a.brightness);
+    let k = 1.0 + a.contrast;
+    r = (r - 0.5) * k + 0.5;
+    g = (g - 0.5) * k + 0.5;
+    b = (b - 0.5) * k + 0.5;
+    let mut l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let s = 1.0 + a.saturation;
+    r = l + (r - l) * s;
+    g = l + (g - l) * s;
+    b = l + (b - l) * s;
+    if a.grayscale {
+        l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = l;
+        g = l;
+        b = l;
+    }
+    let c = |v: f64| v.clamp(0.0, 1.0);
+    [c(r), c(g), c(b)]
 }
 
 /// Output pixel size: k = longEdge / max(docW, docH); W = round(docW*k), H = round(docH*k).
@@ -98,10 +246,10 @@ pub fn output_size(doc_w: f64, doc_h: f64, long_edge: u32) -> Result<(u32, u32, 
     Ok((w, h, k))
 }
 
-/// Parse "#rrggbb" (also "#rgb", "#rrggbbaa"). Output is always opaque.
+/// Parse "#rrggbb" (also "#rgb", "#rrggbbaa"; alpha ignored).
 pub fn parse_color(s: &str) -> Result<[u8; 3], String> {
     let hex = s.trim().trim_start_matches('#');
-    let bad = || format!("Invalid background colour \"{s}\" (expected #rrggbb)");
+    let bad = || format!("Invalid colour \"{s}\" (expected #rrggbb)");
     let v = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).map_err(|_| bad());
     if !hex.is_ascii() {
         return Err(bad());
@@ -113,45 +261,65 @@ pub fn parse_color(s: &str) -> Result<[u8; 3], String> {
     }
 }
 
-/// Render one cell's tile: returns (dest_x, dest_y, tile) already clipped to the cell and canvas.
-fn render_cell(
+/// Signed distance from (px,py) to a rounded rect [0,w]×[0,h] with corner radius r (negative inside).
+#[inline]
+fn rrect_sdf(px: f64, py: f64, w: f64, h: f64, r: f64) -> f64 {
+    let (hx, hy) = (w * 0.5, h * 0.5);
+    let r = r.min(hx).min(hy).max(0.0);
+    let qx = (px - hx).abs() - (hx - r);
+    let qy = (py - hy).abs() - (hy - r);
+    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// Anti-aliased coverage of a pixel whose centre has signed distance `d`.
+#[inline]
+fn cov(d: f64) -> f64 {
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn to_u8(v: f64) -> u8 {
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn finite_or(v: f64, d: f64) -> f64 {
+    if v.is_finite() { v } else { d }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Photo content
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Photo pixels for frame `c` (target px coords), clipped to frame ∩ photo ∩ [0,bound_w)×[0,bound_h), snapped to
+/// whole pixels. Returns (dest_x, dest_y, tile). Flips mirror the (EXIF-oriented) source before cropping; only
+/// the cropped region is actually mirrored.
+fn render_photo_content(
     img: &DynamicImage,
-    cell: &ExportCell,
-    k: f64,
-    out_w: u32,
-    out_h: u32,
+    c: Rect,
+    crop: CropSpec,
+    flip_x: bool,
+    flip_y: bool,
+    bound_w: u32,
+    bound_h: u32,
 ) -> Option<(u32, u32, RgbaImage)> {
-    let (iw, ih) = (img.width() as f64, img.height() as f64);
-    if iw <= 0.0 || ih <= 0.0 || !(cell.w > 0.0 && cell.h > 0.0) {
+    let (iwu, ihu) = (img.width(), img.height());
+    let (iw, ih) = (iwu as f64, ihu as f64);
+    if iwu == 0 || ihu == 0 || !(c.w > 0.0 && c.h > 0.0) {
         return None;
     }
-    let c = Rect {
-        x: cell.x * k,
-        y: cell.y * k,
-        w: cell.w * k,
-        h: cell.h * k,
-    };
-    let crop = CropSpec {
-        zoom: if cell.crop.zoom.is_finite() {
-            cell.crop.zoom
-        } else {
-            1.0
-        },
-        offset_x: cell.crop.offset_x.clamp(0.0, 1.0),
-        offset_y: cell.crop.offset_y.clamp(0.0, 1.0),
-    };
     let p = photo_placement(c, iw, ih, crop);
-    // Destination: cell ∩ photo ∩ canvas, snapped to whole pixels.
+    // Destination: frame ∩ photo ∩ bounds, snapped to whole pixels.
     let dx0 = c.x.max(p.x).round().max(0.0) as i64;
     let dy0 = c.y.max(p.y).round().max(0.0) as i64;
-    let dx1 = ((c.x + c.w).min(p.x + p.w).round() as i64).min(out_w as i64);
-    let dy1 = ((c.y + c.h).min(p.y + p.h).round() as i64).min(out_h as i64);
+    let dx1 = ((c.x + c.w).min(p.x + p.w).round() as i64).min(bound_w as i64);
+    let dy1 = ((c.y + c.h).min(p.y + p.h).round() as i64).min(bound_h as i64);
     if dx1 <= dx0 || dy1 <= dy0 {
         return None;
     }
     let (dw, dh) = ((dx1 - dx0) as u32, (dy1 - dy0) as u32);
     let scale = p.w / iw; // output px per source px
-    // Source region needed (float), then whole-pixel bounds.
+    // Source region needed (float, in flipped-image coords), then whole-pixel bounds.
     let sx0 = (dx0 as f64 - p.x) / scale;
     let sy0 = (dy0 as f64 - p.y) / scale;
     let sx1 = (dx1 as f64 - p.x) / scale;
@@ -160,8 +328,16 @@ fn render_cell(
     let fy0 = sy0.floor().clamp(0.0, ih - 1.0) as u32;
     let fx1 = (sx1.ceil().clamp(fx0 as f64 + 1.0, iw)) as u32;
     let fy1 = (sy1.ceil().clamp(fy0 as f64 + 1.0, ih)) as u32;
-    // Crop FIRST, then resize only that region.
-    let region = img.crop_imm(fx0, fy0, fx1 - fx0, fy1 - fy0).to_rgba8();
+    // The flipped image's region [f0,f1) is the source's mirrored region: crop that, then mirror the crop.
+    let cx0 = if flip_x { iwu - fx1 } else { fx0 };
+    let cy0 = if flip_y { ihu - fy1 } else { fy0 };
+    let mut region = img.crop_imm(cx0, cy0, fx1 - fx0, fy1 - fy0).to_rgba8();
+    if flip_x {
+        image::imageops::flip_horizontal_in_place(&mut region);
+    }
+    if flip_y {
+        image::imageops::flip_vertical_in_place(&mut region);
+    }
     let ox = ((sx0 - fx0 as f64) * scale).round().max(0.0) as u32;
     let oy = ((sy0 - fy0 as f64) * scale).round().max(0.0) as u32;
     let tw = (((fx1 - fx0) as f64 * scale).round() as u32)
@@ -175,57 +351,639 @@ fn render_cell(
     } else {
         image::imageops::resize(&region, tw, th, FilterType::Lanczos3)
     };
-    let tile = image::imageops::crop_imm(&resized, ox, oy, dw, dh).to_image();
+    let tile = if (ox, oy, dw, dh) == (0, 0, tw, th) {
+        resized
+    } else {
+        image::imageops::crop_imm(&resized, ox, oy, dw, dh).to_image()
+    };
     Some((dx0 as u32, dy0 as u32, tile))
 }
 
-/// Render the collage. `progress(done, total)` is called after each cell (may be from worker threads).
+/// Per-item effects applied to a tile in place. Geometry is in output px, local to the frame's top-left.
+struct Effects {
+    adjust: Option<Adjust>,
+    radius: f64,
+    border: f64,
+    border_rgb: [f64; 3],
+    opacity: f64,
+    fw: f64,
+    fh: f64,
+}
+
+impl Effects {
+    fn any(&self) -> bool {
+        self.adjust.is_some() || self.radius > 0.0 || self.border > 0.0 || self.opacity < 1.0
+    }
+}
+
+/// `ox, oy`: frame-local coords of the tile's pixel (0,0) top-left corner.
+fn apply_effects(tile: &mut RgbaImage, ox: f64, oy: f64, e: &Effects) {
+    if !e.any() {
+        return;
+    }
+    let w = tile.width() as usize;
+    if w == 0 {
+        return;
+    }
+    let mask = e.radius > 0.0 || e.border > 0.0;
+    let buf: &mut [u8] = tile;
+    buf.par_chunks_mut(w * 4).enumerate().for_each(|(j, row)| {
+        let py = oy + j as f64 + 0.5;
+        for (i, px) in row.chunks_exact_mut(4).enumerate() {
+            let (mut r, mut g, mut b) = (px[0] as f64, px[1] as f64, px[2] as f64);
+            let mut a = px[3] as f64 / 255.0;
+            if let Some(adj) = &e.adjust {
+                let [nr, ng, nb] = apply_adjust_pixel(r / 255.0, g / 255.0, b / 255.0, adj);
+                r = nr * 255.0;
+                g = ng * 255.0;
+                b = nb * 255.0;
+            }
+            if mask {
+                let d = rrect_sdf(ox + i as f64 + 0.5, py, e.fw, e.fh, e.radius);
+                if e.border > 0.0 {
+                    // `inside` = coverage of the inner (photo) area; the rest of the frame is border.
+                    let inside = cov(d + e.border);
+                    let [br, bg, bb] = e.border_rgb;
+                    r = br + (r - br) * inside;
+                    g = bg + (g - bg) * inside;
+                    b = bb + (b - bb) * inside;
+                    a = 1.0 + (a - 1.0) * inside;
+                }
+                if e.radius > 0.0 {
+                    a *= cov(d);
+                }
+            }
+            a *= e.opacity;
+            px[0] = to_u8(r);
+            px[1] = to_u8(g);
+            px[2] = to_u8(b);
+            px[3] = to_u8(a * 255.0);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shadow
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Alpha-only buffer (0..1, already × opacity) positioned in frame-local output px.
+struct ShadowBuf {
+    a: Vec<f32>,
+    w: u32,
+    h: u32,
+    ox: f64,
+    oy: f64,
+    rgb: [f32; 3],
+}
+
+/// Box radii for an n-pass box blur approximating a gaussian of `sigma` (Kutskir / W3C filter-effects).
+fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
+    let nf = n as f64;
+    let w_ideal = (12.0 * sigma * sigma / nf + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as i64;
+    if wl % 2 == 0 {
+        wl -= 1;
+    }
+    let wl = wl.max(1);
+    let wu = wl + 2;
+    let wlf = wl as f64;
+    let m = ((12.0 * sigma * sigma - nf * wlf * wlf - 4.0 * nf * wlf - 3.0 * nf) / (-4.0 * wlf - 4.0))
+        .round() as i64;
+    (0..n as i64)
+        .map(|i| (((if i < m { wl } else { wu }) - 1) / 2) as usize)
+        .collect()
+}
+
+/// Box-blur every row of `buf` (width `w`) with each radius in turn; zero outside.
+fn blur_rows(buf: &mut [f32], w: usize, radii: &[usize]) {
+    buf.par_chunks_mut(w).for_each_init(
+        || vec![0f32; w],
+        |tmp, row| {
+            for &r in radii {
+                if r == 0 {
+                    continue;
+                }
+                tmp.copy_from_slice(row);
+                let n = row.len();
+                let inv = 1.0 / (2 * r + 1) as f64;
+                let mut acc: f64 = tmp[..(r + 1).min(n)].iter().map(|&v| v as f64).sum();
+                for i in 0..n {
+                    row[i] = (acc * inv) as f32;
+                    if i + r + 1 < n {
+                        acc += tmp[i + r + 1] as f64;
+                    }
+                    if i >= r {
+                        acc -= tmp[i - r] as f64;
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn transpose(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut dst = vec![0f32; w * h];
+    dst.par_chunks_mut(h).enumerate().for_each(|(x, col)| {
+        for (y, v) in col.iter_mut().enumerate() {
+            *v = src[y * w + x];
+        }
+    });
+    dst
+}
+
+/// 3-pass box blur ≈ gaussian(sigma), separable (rows, transpose, rows, transpose back).
+fn gaussian_blur(buf: &mut Vec<f32>, w: usize, h: usize, sigma: f64) {
+    if sigma < 0.3 || w == 0 || h == 0 {
+        return;
+    }
+    let radii = box_radii(sigma, 3);
+    blur_rows(buf, w, &radii);
+    let mut t = transpose(buf, w, h);
+    blur_rows(&mut t, h, &radii);
+    *buf = transpose(&t, h, w);
+}
+
+fn build_shadow(fw: f64, fh: f64, radius: f64, sigma: f64, alpha: f64, rgb: [u8; 3]) -> ShadowBuf {
+    let pad = if sigma >= 0.3 { (3.0 * sigma).ceil() as i64 + 2 } else { 1 };
+    let w = (fw.ceil() as i64 + 2 * pad).max(1) as usize;
+    let h = (fh.ceil() as i64 + 2 * pad).max(1) as usize;
+    let (ox, oy) = (-pad as f64, -pad as f64);
+    let mut a = vec![0f32; w * h];
+    a.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+        let py = oy + j as f64 + 0.5;
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = (cov(rrect_sdf(ox + i as f64 + 0.5, py, fw, fh, radius)) * alpha) as f32;
+        }
+    });
+    gaussian_blur(&mut a, w, h, sigma);
+    ShadowBuf {
+        a,
+        w: w as u32,
+        h: h as u32,
+        ox,
+        oy,
+        rgb: [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Compositing
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Source of premultiplied texels (0..255 scale). `x`,`y` are always in bounds.
+trait Texels: Sync {
+    fn size(&self) -> (u32, u32);
+    fn texel(&self, x: u32, y: u32) -> [f32; 4];
+}
+
+impl Texels for RgbaImage {
+    fn size(&self) -> (u32, u32) {
+        self.dimensions()
+    }
+    #[inline]
+    fn texel(&self, x: u32, y: u32) -> [f32; 4] {
+        let p = self.get_pixel(x, y).0;
+        let a = p[3] as f32;
+        let m = a / 255.0;
+        [p[0] as f32 * m, p[1] as f32 * m, p[2] as f32 * m, a]
+    }
+}
+
+impl Texels for ShadowBuf {
+    fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+    #[inline]
+    fn texel(&self, x: u32, y: u32) -> [f32; 4] {
+        let a = self.a[y as usize * self.w as usize + x as usize];
+        [self.rgb[0] * a, self.rgb[1] * a, self.rgb[2] * a, a * 255.0]
+    }
+}
+
+/// Where a frame-local layer lands on the canvas: rotate by θ about the frame centre, then translate.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    /// frame centre in canvas px
+    cc: (f64, f64),
+    /// frame centre in local px (w/2, h/2)
+    cl: (f64, f64),
+    cos: f64,
+    sin: f64,
+    /// screen-space translation (shadow offset, not rotated), canvas px
+    t: (f64, f64),
+}
+
+impl Placement {
+    fn forward(&self, lx: f64, ly: f64) -> (f64, f64) {
+        let (dx, dy) = (lx - self.cl.0, ly - self.cl.1);
+        (
+            self.cc.0 + self.t.0 + dx * self.cos - dy * self.sin,
+            self.cc.1 + self.t.1 + dx * self.sin + dy * self.cos,
+        )
+    }
+}
+
+/// Composite `src` (whose pixel (0,0) top-left sits at local (ox,oy)) onto the opaque canvas with bilinear
+/// inverse mapping and premultiplied alpha, clipped to the canvas. Only the rotated bbox is visited.
+fn composite<S: Texels>(canvas: &mut RgbaImage, src: &S, ox: f64, oy: f64, pl: &Placement) {
+    let (sw, sh) = src.size();
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let (cw, ch) = canvas.dimensions();
+    let corners = [
+        pl.forward(ox, oy),
+        pl.forward(ox + sw as f64, oy),
+        pl.forward(ox, oy + sh as f64),
+        pl.forward(ox + sw as f64, oy + sh as f64),
+    ];
+    let minx = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let maxx = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let miny = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let maxy = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    if !(minx.is_finite() && maxx.is_finite() && miny.is_finite() && maxy.is_finite()) {
+        return;
+    }
+    let x0 = minx.floor().max(0.0) as i64;
+    let x1 = (maxx.ceil() as i64).min(cw as i64);
+    let y0 = miny.floor().max(0.0) as i64;
+    let y1 = (maxy.ceil() as i64).min(ch as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
+    let stride = cw as usize * 4;
+    let (swf, shf) = (sw as f64, sh as f64);
+    let (swi, shi) = (sw as i64, sh as i64);
+    let buf: &mut [u8] = canvas;
+    buf[y0 * stride..y1 * stride]
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(jj, row)| {
+            let dy = (y0 + jj) as f64 + 0.5 - pl.cc.1 - pl.t.1;
+            for x in x0..x1 {
+                let dx = x as f64 + 0.5 - pl.cc.0 - pl.t.0;
+                // inverse rotation into local space, then into texel space (texel centres at i + 0.5)
+                let u = pl.cl.0 + dx * pl.cos + dy * pl.sin - ox - 0.5;
+                let v = pl.cl.1 - dx * pl.sin + dy * pl.cos - oy - 0.5;
+                if u <= -1.0 || v <= -1.0 || u >= swf || v >= shf {
+                    continue;
+                }
+                let (fu, fv) = (u.floor(), v.floor());
+                let (tx, ty) = ((u - fu) as f32, (v - fv) as f32);
+                let (iu, iv) = (fu as i64, fv as i64);
+                let mut acc = [0f32; 4];
+                for (yy, wy) in [(iv, 1.0 - ty), (iv + 1, ty)] {
+                    if yy < 0 || yy >= shi || wy == 0.0 {
+                        continue;
+                    }
+                    for (xx, wx) in [(iu, 1.0 - tx), (iu + 1, tx)] {
+                        if xx < 0 || xx >= swi || wx == 0.0 {
+                            continue;
+                        }
+                        let t = src.texel(xx as u32, yy as u32);
+                        let wgt = wx * wy;
+                        for k in 0..4 {
+                            acc[k] += t[k] * wgt;
+                        }
+                    }
+                }
+                if acc[3] <= 0.0 {
+                    continue;
+                }
+                let inv = 1.0 - (acc[3] / 255.0).min(1.0);
+                let d = &mut row[x * 4..x * 4 + 4];
+                for k in 0..3 {
+                    d[k] = (acc[k] + d[k] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                }
+                d[3] = 255;
+            }
+        });
+}
+
+/// Straight-alpha blit at an integer position onto the opaque canvas (clipped). Opaque pixels are copied exactly.
+fn blit(canvas: &mut RgbaImage, tile: &RgbaImage, x: i64, y: i64) {
+    let (cw, ch) = (canvas.width() as i64, canvas.height() as i64);
+    let (tw, th) = (tile.width() as i64, tile.height() as i64);
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + tw).min(cw), (y + th).min(ch));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = cw as usize * 4;
+    let tstride = tw as usize * 4;
+    let traw: &[u8] = tile;
+    let buf: &mut [u8] = canvas;
+    buf[y0 as usize * stride..y1 as usize * stride]
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(jj, row)| {
+            let ty = (y0 + jj as i64 - y) as usize;
+            let trow = &traw[ty * tstride..(ty + 1) * tstride];
+            for cx in x0..x1 {
+                let tx = (cx - x) as usize;
+                let s = &trow[tx * 4..tx * 4 + 4];
+                let a = s[3] as u32;
+                let d = &mut row[cx as usize * 4..cx as usize * 4 + 4];
+                match a {
+                    0 => {}
+                    255 => {
+                        d[..3].copy_from_slice(&s[..3]);
+                        d[3] = 255;
+                    }
+                    _ => {
+                        for k in 0..3 {
+                            d[k] = ((s[k] as u32 * a + d[k] as u32 * (255 - a) + 127) / 255) as u8;
+                        }
+                        d[3] = 255;
+                    }
+                }
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layer preparation
+// ---------------------------------------------------------------------------------------------------------------
+
+enum PhotoTile {
+    /// rotation 0: tile already in canvas px at an integer position (identical to the v1 axis-aligned path)
+    Blit { x: i64, y: i64, img: RgbaImage },
+    /// rotated: tile in frame-local px with pixel (0,0) at (ox, oy)
+    Rotated {
+        img: RgbaImage,
+        ox: f64,
+        oy: f64,
+        pl: Placement,
+    },
+}
+
+enum Prepared {
+    Empty,
+    Photo {
+        shadow: Option<(ShadowBuf, Placement)>,
+        tile: Option<PhotoTile>,
+    },
+    Raster {
+        x: i64,
+        y: i64,
+        img: RgbaImage,
+    },
+}
+
+fn prepare_photo(
+    img: &DynamicImage,
+    p: &ExportPhoto,
+    k: f64,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Prepared, String> {
+    let f = &p.frame;
+    let c = Rect {
+        x: f.x * k,
+        y: f.y * k,
+        w: f.w * k,
+        h: f.h * k,
+    };
+    if ![c.x, c.y, c.w, c.h].iter().all(|v| v.is_finite()) || !(c.w > 0.0 && c.h > 0.0) {
+        return Ok(Prepared::Empty);
+    }
+    let crop = CropSpec {
+        zoom: finite_or(p.crop.zoom, 1.0),
+        offset_x: finite_or(p.crop.offset_x, 0.5).clamp(0.0, 1.0),
+        offset_y: finite_or(p.crop.offset_y, 0.5).clamp(0.0, 1.0),
+    };
+    let s = &p.style;
+    let opacity = finite_or(s.opacity, 1.0).clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return Ok(Prepared::Empty);
+    }
+    let theta = finite_or(f.rotation, 0.0).rem_euclid(360.0);
+    let rotated = theta > 1e-9 && theta < 360.0 - 1e-9;
+    let rad = theta.to_radians();
+    let pl = Placement {
+        cc: (c.x + c.w * 0.5, c.y + c.h * 0.5),
+        cl: (c.w * 0.5, c.h * 0.5),
+        cos: if rotated { rad.cos() } else { 1.0 },
+        sin: if rotated { rad.sin() } else { 0.0 },
+        t: (0.0, 0.0),
+    };
+    let radius = (finite_or(s.radius, 0.0) * k).max(0.0);
+    let border = (finite_or(s.border_width, 0.0) * k).max(0.0);
+    let border_rgb = if border > 0.0 {
+        let [r, g, b] = parse_color(&s.border_color)?;
+        [r as f64, g as f64, b as f64]
+    } else {
+        [0.0; 3]
+    };
+    let eff = Effects {
+        adjust: (!p.adjust.colour_neutral()).then_some(p.adjust),
+        radius,
+        border,
+        border_rgb,
+        opacity,
+        fw: c.w,
+        fh: c.h,
+    };
+
+    let sh = &s.shadow;
+    let shadow_alpha = (finite_or(sh.opacity, 0.0) * opacity).clamp(0.0, 1.0);
+    let shadow = if sh.enabled && shadow_alpha > 0.0 {
+        let rgb = parse_color(&sh.color)?;
+        let sigma = finite_or(sh.blur, 0.0).max(0.0) / 2.0 * k;
+        let buf = build_shadow(c.w, c.h, radius, sigma, shadow_alpha, rgb);
+        let spl = Placement {
+            t: (finite_or(sh.offset_x, 0.0) * k, finite_or(sh.offset_y, 0.0) * k),
+            ..pl
+        };
+        Some((buf, spl))
+    } else {
+        None
+    };
+
+    let (fx, fy) = (p.adjust.flip_x, p.adjust.flip_y);
+    let tile = if !rotated {
+        render_photo_content(img, c, crop, fx, fy, out_w, out_h).map(|(dx, dy, mut t)| {
+            apply_effects(&mut t, dx as f64 - c.x, dy as f64 - c.y, &eff);
+            PhotoTile::Blit {
+                x: dx as i64,
+                y: dy as i64,
+                img: t,
+            }
+        })
+    } else {
+        // Render only the frame-sized tile; rotation happens while compositing.
+        let local = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: c.w,
+            h: c.h,
+        };
+        let (tw, th) = (c.w.ceil() as u32, c.h.ceil() as u32);
+        render_photo_content(img, local, crop, fx, fy, tw, th).map(|(dx, dy, mut t)| {
+            apply_effects(&mut t, dx as f64, dy as f64, &eff);
+            PhotoTile::Rotated {
+                img: t,
+                ox: dx as f64,
+                oy: dy as f64,
+                pl,
+            }
+        })
+    };
+    Ok(Prepared::Photo { shadow, tile })
+}
+
+/// Resize straight-alpha RGBA via premultiplied alpha (avoids dark fringes around transparent pixels).
+fn resize_premultiplied(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let mut pre = img.clone();
+    for p in pre.pixels_mut() {
+        let a = p[3] as u32;
+        for k in 0..3 {
+            p[k] = ((p[k] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let mut out = image::imageops::resize(&pre, w, h, FilterType::Lanczos3);
+    for p in out.pixels_mut() {
+        let a = p[3] as u32;
+        if a == 0 {
+            p.0 = [0, 0, 0, 0];
+        } else if a < 255 {
+            for k in 0..3 {
+                p[k] = ((p[k] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn prepare_raster(r: &ExportRaster, k: f64) -> Result<Prepared, String> {
+    let b64 = r.png_base64.trim();
+    let b64 = match b64.find(";base64,") {
+        Some(i) if b64.starts_with("data:") => &b64[i + 8..],
+        _ => b64,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Invalid raster layer data: {e}"))?;
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Cannot decode raster layer: {e}"))?
+        .to_rgba8();
+    let (tw, th) = (r.w * k, r.h * k);
+    if ![r.x, r.y, tw, th].iter().all(|v| v.is_finite()) || !(tw > 0.0 && th > 0.0) {
+        return Ok(Prepared::Empty);
+    }
+    let (tw, th) = ((tw.round() as u32).max(1), (th.round() as u32).max(1));
+    let (iw, ih) = img.dimensions();
+    let img = if (iw as i64 - tw as i64).abs() > 1 || (ih as i64 - th as i64).abs() > 1 {
+        resize_premultiplied(&img, tw, th)
+    } else {
+        img
+    };
+    Ok(Prepared::Raster {
+        x: (r.x * k).round() as i64,
+        y: (r.y * k).round() as i64,
+        img,
+    })
+}
+
+type Slot = (Mutex<Option<Arc<DynamicImage>>>, AtomicUsize);
+
+/// Decoded originals: one decode per distinct path, dropped after the last layer using it.
+struct SourceCache {
+    entries: HashMap<String, Slot>,
+}
+
+impl SourceCache {
+    fn new(layers: &[ExportLayer]) -> Self {
+        let mut entries: HashMap<String, Slot> = HashMap::new();
+        for l in layers {
+            if let ExportLayer::Photo(p) = l {
+                entries
+                    .entry(p.path.clone())
+                    .or_insert_with(|| (Mutex::new(None), AtomicUsize::new(0)))
+                    .1
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        SourceCache { entries }
+    }
+
+    fn get(&self, path: &str) -> Result<Arc<DynamicImage>, String> {
+        let (slot, _) = &self.entries[path];
+        // Holding the slot lock while decoding makes other users of the same path wait instead of re-decoding.
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(img) = g.as_ref() {
+            return Ok(img.clone());
+        }
+        let img = Arc::new(open_oriented(Path::new(path))?);
+        *g = Some(img.clone());
+        Ok(img)
+    }
+
+    fn release(&self, path: &str) {
+        let (slot, remaining) = &self.entries[path];
+        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+}
+
+/// Render the collage. `progress(done, total)` is called once with 0 and after each layer (may be from worker
+/// threads). Layers are prepared in parallel and composited in order.
 pub fn render<F>(req: &ExportRequest, progress: F) -> Result<RgbaImage, String>
 where
     F: Fn(usize, usize) + Sync,
 {
-    use rayon::prelude::*;
     let (out_w, out_h, k) = output_size(req.doc_width, req.doc_height, req.long_edge)?;
     let [r, g, b] = parse_color(&req.background)?;
-    let total = req.cells.len();
+    let total = req.layers.len();
     progress(0, total);
     let done = AtomicUsize::new(0);
+    let cache = SourceCache::new(&req.layers);
 
-    // Decode each distinct source once; share between cells using the same file.
-    let cache: Mutex<HashMap<String, Arc<DynamicImage>>> = Mutex::new(HashMap::new());
-    let load = |path: &str| -> Result<Arc<DynamicImage>, String> {
-        if let Some(img) = cache.lock().unwrap().get(path) {
-            return Ok(img.clone());
-        }
-        let img = Arc::new(open_oriented(Path::new(path))?);
-        let uses = req.cells.iter().filter(|c| c.path == path).count();
-        if uses > 1 {
-            cache.lock().unwrap().insert(path.to_string(), img.clone());
-        }
-        Ok(img)
-    };
-
-    let tiles: Vec<Option<(u32, u32, RgbaImage)>> = req
-        .cells
+    let prepared: Vec<Prepared> = req
+        .layers
         .par_iter()
-        .map(|cell| {
-            let img = load(&cell.path)?;
-            let tile = render_cell(&img, cell, k, out_w, out_h);
-            drop(img);
+        .map(|layer| {
+            let res = match layer {
+                ExportLayer::Photo(p) => {
+                    let res = cache
+                        .get(&p.path)
+                        .and_then(|img| prepare_photo(&img, p, k, out_w, out_h));
+                    cache.release(&p.path);
+                    res
+                }
+                ExportLayer::Raster(r) => prepare_raster(r, k),
+            }?;
             let n = done.fetch_add(1, Ordering::SeqCst) + 1;
             progress(n, total);
-            Ok(tile)
+            Ok(res)
         })
         .collect::<Result<_, String>>()?;
 
     let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba([r, g, b, 255]));
-    for (x, y, tile) in tiles.into_iter().flatten() {
-        image::imageops::overlay(&mut canvas, &tile, x as i64, y as i64);
+    for p in &prepared {
+        match p {
+            Prepared::Empty => {}
+            Prepared::Photo { shadow, tile } => {
+                if let Some((buf, pl)) = shadow {
+                    composite(&mut canvas, buf, buf.ox, buf.oy, pl);
+                }
+                match tile {
+                    Some(PhotoTile::Blit { x, y, img }) => blit(&mut canvas, img, *x, *y),
+                    Some(PhotoTile::Rotated { img, ox, oy, pl }) => {
+                        composite(&mut canvas, img, *ox, *oy, pl)
+                    }
+                    None => {}
+                }
+            }
+            Prepared::Raster { x, y, img } => blit(&mut canvas, img, *x, *y),
+        }
     }
     Ok(canvas)
 }
 
-/// Encode to PNG or JPEG (quality clamped to 1..=100).
+/// Encode to PNG, JPEG (quality clamped to 1..=100) or lossless WebP (quality ignored).
 pub fn encode_to_file(
     img: &RgbaImage,
     format: ExportFormat,
@@ -233,7 +991,7 @@ pub fn encode_to_file(
     out: &Path,
 ) -> Result<(), String> {
     use std::io::BufWriter;
-    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    let rgb: RgbImage = img.convert();
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Cannot create folder {}: {e}", dir.display()))?;
@@ -247,6 +1005,12 @@ pub fn encode_to_file(
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(1, 100))
                 .encode_image(&rgb)
         }
+        ExportFormat::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut w).encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        ),
     };
     res.map_err(|e| format!("Cannot encode {}: {e}", out.display()))?;
     use std::io::Write;
@@ -272,220 +1036,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::imaging::tests::temp_dir;
-    use image::{Rgb, RgbImage};
-
-    const RED: [u8; 3] = [255, 0, 0];
-    const BLUE: [u8; 3] = [0, 0, 255];
-    const GREEN: [u8; 3] = [0, 255, 0];
-
-    fn near(px: &Rgba<u8>, c: [u8; 3]) -> bool {
-        (0..3).all(|i| (px[i] as i32 - c[i] as i32).abs() <= 8)
-    }
-
-    fn req(doc_w: f64, doc_h: f64, long_edge: u32, cells: Vec<ExportCell>) -> ExportRequest {
-        ExportRequest {
-            doc_width: doc_w,
-            doc_height: doc_h,
-            background: "#00ff00".into(),
-            long_edge,
-            format: ExportFormat::Png,
-            quality: 90,
-            out_path: String::new(),
-            cells,
-        }
-    }
-
-    fn cell(x: f64, y: f64, w: f64, h: f64, path: &Path, ox: f64) -> ExportCell {
-        ExportCell {
-            x,
-            y,
-            w,
-            h,
-            path: path.to_string_lossy().into_owned(),
-            crop: CropSpec {
-                zoom: 1.0,
-                offset_x: ox,
-                offset_y: 0.5,
-            },
-        }
-    }
-
-    #[test]
-    fn output_size_rounding() {
-        let (w, h, _) = output_size(3000.0, 2000.0, 1080).unwrap();
-        assert_eq!((w, h), (1080, 720));
-        let (w, h, k) = output_size(3000.0, 1999.0, 2048).unwrap();
-        assert_eq!((w, h), (2048, 1365)); // 1364.65 -> 1365
-        assert!((k - 2048.0 / 3000.0).abs() < 1e-12);
-        // Portrait: long edge is the height.
-        let (w, h, _) = output_size(3000.0, 4500.0, 3000).unwrap();
-        assert_eq!((w, h), (2000, 3000));
-        assert_eq!(output_size(3000.0, 1000.0, 1000).unwrap().1, 333); // 333.33
-        assert_eq!(output_size(3000.0, 1001.5, 1000).unwrap().1, 334); // 333.83
-        assert!(output_size(0.0, 10.0, 100).is_err());
-        assert!(output_size(10.0, 10.0, 0).is_err());
-    }
-
-    #[test]
-    fn parse_colors() {
-        assert_eq!(parse_color("#ffffff").unwrap(), [255, 255, 255]);
-        assert_eq!(parse_color("#1a2B3c").unwrap(), [0x1a, 0x2b, 0x3c]);
-        assert_eq!(parse_color("#f00").unwrap(), [255, 0, 0]);
-        assert!(parse_color("red").is_err());
-        assert!(parse_color("#ggg000").is_err());
-    }
-
-    #[test]
-    fn placement_matches_ts() {
-        let c = Rect {
-            x: 10.0,
-            y: 20.0,
-            w: 100.0,
-            h: 100.0,
-        };
-        let p = photo_placement(
-            c,
-            200.0,
-            100.0,
-            CropSpec {
-                zoom: 1.0,
-                offset_x: 0.5,
-                offset_y: 0.5,
-            },
-        );
-        assert_eq!(
-            p,
-            Rect {
-                x: -40.0,
-                y: 20.0,
-                w: 200.0,
-                h: 100.0
-            }
-        );
-        let p = photo_placement(
-            c,
-            200.0,
-            100.0,
-            CropSpec {
-                zoom: 2.0,
-                offset_x: 0.0,
-                offset_y: 1.0,
-            },
-        );
-        assert_eq!(
-            p,
-            Rect {
-                x: 10.0,
-                y: -80.0,
-                w: 400.0,
-                h: 200.0
-            }
-        );
-    }
-
-    #[test]
-    fn two_cells_side_by_side() {
-        let dir = temp_dir("export2");
-        let a = dir.join("red.png");
-        let b = dir.join("blue.png");
-        RgbImage::from_pixel(64, 48, Rgb(RED)).save(&a).unwrap();
-        RgbImage::from_pixel(30, 90, Rgb(BLUE)).save(&b).unwrap();
-        // Doc 300x100; cells [0,140]x[0,100] and [160,300]x[0,100]; gap 140..160. Long edge 600 -> k=2.
-        let mut r = req(
-            300.0,
-            100.0,
-            600,
-            vec![
-                cell(0.0, 0.0, 140.0, 100.0, &a, 0.5),
-                cell(160.0, 0.0, 140.0, 100.0, &b, 0.5),
-            ],
-        );
-        let calls = Mutex::new(Vec::new());
-        let img = render(&r, |d, t| calls.lock().unwrap().push((d, t))).unwrap();
-        assert_eq!(img.dimensions(), (600, 200));
-        assert!(near(img.get_pixel(140, 100), RED));
-        assert!(near(img.get_pixel(460, 100), BLUE));
-        assert!(near(img.get_pixel(300, 100), GREEN)); // gap
-        assert!(near(img.get_pixel(1, 1), RED));
-        assert!(near(img.get_pixel(598, 198), BLUE));
-        assert!(near(img.get_pixel(281, 5), GREEN));
-        assert!(near(img.get_pixel(318, 195), GREEN));
-        let mut c = calls.into_inner().unwrap();
-        c.sort();
-        assert_eq!(c, vec![(0, 2), (1, 2), (2, 2)]);
-
-        // Full export writes a file of the right size, both formats.
-        r.out_path = dir.join("out.png").to_string_lossy().into_owned();
-        let res = export(&r, |_, _| {}).unwrap();
-        assert_eq!((res.width, res.height), (600, 200));
-        let back = image::open(&r.out_path).unwrap().to_rgba8();
-        assert!(near(back.get_pixel(300, 100), GREEN));
-        r.format = ExportFormat::Jpeg;
-        r.out_path = dir.join("out.jpg").to_string_lossy().into_owned();
-        export(&r, |_, _| {}).unwrap();
-        assert_eq!(image::image_dimensions(&r.out_path).unwrap(), (600, 200));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn crop_offset_selects_side() {
-        let dir = temp_dir("crop");
-        let p = dir.join("halves.png");
-        let mut src = RgbImage::new(200, 100);
-        for (x, _, px) in src.enumerate_pixels_mut() {
-            *px = Rgb(if x < 100 { RED } else { BLUE });
-        }
-        src.save(&p).unwrap();
-        // Cell 50x100 (narrower than the 2:1 image): photo scaled to 200x100, overflow 150.
-        let render_with = |ox: f64| {
-            let r = req(50.0, 100.0, 100, vec![cell(0.0, 0.0, 50.0, 100.0, &p, ox)]);
-            render(&r, |_, _| {}).unwrap()
-        };
-        let left = render_with(0.0);
-        assert_eq!(left.dimensions(), (50, 100));
-        assert!(near(left.get_pixel(25, 50), RED));
-        assert!(near(left.get_pixel(2, 50), RED));
-        assert!(near(left.get_pixel(47, 50), RED));
-        let right = render_with(1.0);
-        assert!(near(right.get_pixel(25, 50), BLUE));
-        assert!(near(right.get_pixel(2, 50), BLUE));
-        assert!(near(right.get_pixel(47, 50), BLUE));
-        // Centred: the red/blue boundary sits in the middle of the cell.
-        let mid = render_with(0.5);
-        assert!(near(mid.get_pixel(10, 50), RED));
-        assert!(near(mid.get_pixel(40, 50), BLUE));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_source_is_error() {
-        let r = req(
-            100.0,
-            100.0,
-            100,
-            vec![cell(
-                0.0,
-                0.0,
-                100.0,
-                100.0,
-                Path::new("Z:/does/not/exist.png"),
-                0.5,
-            )],
-        );
-        assert!(render(&r, |_, _| {}).is_err());
-    }
-
-    #[test]
-    fn request_deserializes_camel_case() {
-        let json = r##"{"docWidth":3000,"docHeight":2000,"background":"#ffffff","longEdge":1080,
-            "format":"jpeg","quality":92,"outPath":"C:/x.jpg",
-            "cells":[{"x":0,"y":0,"w":10,"h":10,"path":"a.jpg","crop":{"zoom":1,"offsetX":0.5,"offsetY":0.25}}]}"##;
-        let r: ExportRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(r.format, ExportFormat::Jpeg);
-        assert_eq!(r.long_edge, 1080);
-        assert_eq!(r.cells[0].crop.offset_y, 0.25);
-    }
-}
+#[path = "export_tests.rs"]
+mod tests;

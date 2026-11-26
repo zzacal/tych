@@ -1,23 +1,41 @@
-// Application state, actions and undo/redo. Module-level singleton.
-import { computeLayout } from './layout';
-import { defaultCrop, defaultProject } from './model';
-import type { Asset, Crop, LayoutResult, Project } from './model';
+// Application state, actions and undo/redo (v2: freeform items). Module-level singleton, no DOM.
+import { arrangeFrames, defaultPhotoFrame, fitCanvasToContent } from './arrange';
+import {
+  DOC_WIDTH, defaultAdjust, defaultCrop, defaultProject, defaultShape, defaultStyle, defaultText, normalizeProject, rotatedBounds,
+} from './model';
+import type { AlignOp, Asset, FrameRect, Item, ItemPatch, Project, Template, ZOp } from './model';
 
-export interface UIState { selected: number; cropMode: boolean; projectPath: string | null; dirty: boolean }
+export interface UIState {
+  selection: string[];          // item ids, in selection order
+  cropItem: string | null;      // photo in crop mode
+  editingText: string | null;   // text item being edited in place
+  projectPath: string | null;
+  dirty: boolean;
+  message: string | null;       // last action feedback
+}
+
+/** true = key derived from (action, ids, patched key paths); string = explicit key. */
+export type Coalesce = boolean | string;
 
 const UNDO_CAP = 200;
-/** Consecutive coalescible edits with the same key within this window merge into one undo entry. */
+/** Consecutive coalescible edits with the same key within this (sliding) window merge into one undo entry. */
 const COALESCE_MS = 800;
+const MIN_SIZE = 20;
+const STEP = 60;
+const TEMPLATES: Template[] = ['auto-rows', 'grid-auto', '1x2', '2x1', '1x3', '3x1', '2x2', '2x3', '3x2', '3x3', 'big-left', 'big-top'];
+
+const freshUI = (path: string | null = null): UIState =>
+  ({ selection: [], cropItem: null, editingText: null, projectPath: path, dirty: false, message: null });
 
 let project: Project = defaultProject();
-let ui: UIState = { selected: -1, cropMode: false, projectPath: null, dirty: false };
+let ui: UIState = freshUI();
 let undoStack: Project[] = [];
 let redoStack: Project[] = [];
-let layoutCache: { project: Project; layout: LayoutResult } | null = null;
+let lastEdit: { key: string; t: number } | null = null;
 let nextAssetId = 1;
 let nextItemId = 1;
-/** Key + time of the last coalescible edit (e.g. 'crop:i3', 'arrange:gap'); null after any other change. */
-let lastEdit: { key: string; t: number } | null = null;
+let clipboard: Item[] = [];
+let pasteCount = 0;
 const listeners = new Set<() => void>();
 
 let now: () => number = () => Date.now();
@@ -26,10 +44,8 @@ export function __setNow(fn?: () => number): void { now = fn ?? (() => Date.now(
 
 export function getProject(): Readonly<Project> { return project; }
 export function getUI(): Readonly<UIState> { return ui; }
-export function getLayout(): LayoutResult {
-  if (!layoutCache || layoutCache.project !== project) layoutCache = { project, layout: computeLayout(project) };
-  return layoutCache.layout;
-}
+export function getItem(id: string): Readonly<Item> | undefined { return project.items.find((it) => it.id === id); }
+export function getAsset(id: string): Readonly<Asset> | undefined { return project.assets.find((a) => a.id === id); }
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn);
   return () => { listeners.delete(fn); };
@@ -39,21 +55,27 @@ function emit(): void { for (const fn of [...listeners]) fn(); }
 export function canUndo(): boolean { return undoStack.length > 0; }
 export function canRedo(): boolean { return redoStack.length > 0; }
 
-function clampSelection(): void {
-  const n = project.items.length;
-  if (ui.selected >= n) ui = { ...ui, selected: n - 1 };
-  if (ui.selected < 0 && ui.selected !== -1) ui = { ...ui, selected: -1 };
-  if (ui.selected === -1 && ui.cropMode) ui = { ...ui, cropMode: false };
+/** Drop ids that no longer exist from selection / crop / text edit. */
+function sanitizeUI(): void {
+  const ids = new Set(project.items.map((it) => it.id));
+  const selection = ui.selection.filter((id) => ids.has(id));
+  const cropItem = ui.cropItem && ids.has(ui.cropItem) ? ui.cropItem : null;
+  const editingText = ui.editingText && ids.has(ui.editingText) ? ui.editingText : null;
+  if (selection.length !== ui.selection.length || cropItem !== ui.cropItem || editingText !== ui.editingText)
+    ui = { ...ui, selection, cropItem, editingText };
 }
+
+/** Settings that are not undoable (arrange/export) survive undo/redo. */
+const keepSettings = (p: Project): Project => ({ ...p, arrange: project.arrange, export: project.export });
 
 export function undo(): void {
   const prev = undoStack.pop();
   if (!prev) return;
   redoStack.push(project);
-  project = prev;
+  project = keepSettings(prev);
   lastEdit = null;
   ui = { ...ui, dirty: true };
-  clampSelection();
+  sanitizeUI();
   emit();
 }
 export function redo(): void {
@@ -61,23 +83,22 @@ export function redo(): void {
   if (!next) return;
   undoStack.push(project);
   if (undoStack.length > UNDO_CAP) undoStack.shift();
-  project = next;
+  project = keepSettings(next);
   lastEdit = null;
   ui = { ...ui, dirty: true };
-  clampSelection();
+  sanitizeUI();
   emit();
 }
 
-/** Run an undoable mutation on a fresh clone of the project. */
 /**
- * Run an undoable mutation on a fresh clone of the project.
- * With `coalesceKey`, a call that follows another call with the same key within COALESCE_MS
- * (and with no other undoable change in between) amends the previous undo entry instead of adding one.
+ * Run an undoable mutation on a fresh clone of the project. Return `false` from `mutate` to abort (no-op).
+ * With `coalesceKey`, a call following another with the same key within COALESCE_MS (sliding; no other undoable
+ * change / undo / redo in between) amends the previous undo entry. `uiPatch` (evaluated after `mutate`) updates the UI.
  */
-function commit(mutate: (p: Project) => number | void, coalesceKey?: string): void {
+function commit(mutate: (p: Project) => boolean | void, coalesceKey?: string, uiPatch?: () => Partial<UIState>): boolean {
   const before = project;
   const next = structuredClone(project) as Project;
-  const sel = mutate(next);
+  if (mutate(next) === false) return false;
   const t = now();
   const merge = coalesceKey !== undefined && !!lastEdit && lastEdit.key === coalesceKey
     && t - lastEdit.t < COALESCE_MS && undoStack.length > 0;
@@ -88,125 +109,383 @@ function commit(mutate: (p: Project) => number | void, coalesceKey?: string): vo
   lastEdit = coalesceKey !== undefined ? { key: coalesceKey, t } : null;
   redoStack = [];
   project = next;
-  ui = { ...ui, dirty: true };
-  if (typeof sel === 'number') ui = { ...ui, selected: sel };
-  clampSelection();
+  ui = { ...ui, ...(uiPatch ? uiPatch() : {}), dirty: true };
+  sanitizeUI();
   emit();
+  return true;
 }
 
-function idNum(id: string, prefix: string): number {
-  if (!id.startsWith(prefix)) return 0;
+/** Flattened key paths of a (nested) patch object, e.g. ['frame.x', 'style.shadow.blur']. */
+function keyPaths(o: object, prefix = ''): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(o)) {
+    const p = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === 'object' && !Array.isArray(v)) out.push(...keyPaths(v, p));
+    else out.push(p);
+  }
+  return out;
+}
+function coalesceKey(action: string, ids: string[], paths: string[], c: Coalesce | undefined): string | undefined {
+  if (typeof c === 'string') return c;
+  if (!c) return undefined;
+  return `${action}|${[...new Set(ids)].sort().join(',')}|${[...new Set(paths)].sort().join(',')}`;
+}
+
+function idNum(id: unknown, prefix: string): number {
+  if (typeof id !== 'string' || !id.startsWith(prefix)) return 0;
   const n = Number(id.slice(prefix.length));
   return Number.isInteger(n) && n > 0 ? n : 0;
 }
-const newItem = (assetId: string) => ({ id: `i${nextItemId++}`, assetId, crop: defaultCrop() });
+const newItemId = () => `i${nextItemId++}`;
+const newAssetId = () => `a${nextAssetId++}`;
 
-/** Map an old selection index through a move of element from -> to. */
-function moveIndex(sel: number, from: number, to: number): number {
-  if (sel === from) return to;
-  if (from < sel && sel <= to) return sel - 1;
-  if (to <= sel && sel < from) return sel + 1;
-  return sel;
+const canvasRect = (p: Project) => ({ width: DOC_WIDTH, height: p.canvas.height });
+const assetAspect = (p: Project, assetId: string | undefined) => {
+  const a = p.assets.find((x) => x.id === assetId);
+  return a && a.width > 0 && a.height > 0 ? a.width / a.height : 4 / 3;
+};
+const isFree = (it: Item) => !it.locked && !it.hidden;
+const clampFrame = (f: FrameRect): FrameRect => ({ ...f, w: Math.max(MIN_SIZE, f.w), h: Math.max(MIN_SIZE, f.h) });
+const selectOnly = (ids: string[]) => (): Partial<UIState> => ({ selection: [...ids], cropItem: null, editingText: null });
+
+function photoItem(assetId: string, frame: FrameRect): Item {
+  return {
+    id: newItemId(), kind: 'photo', frame, style: defaultStyle(), locked: false, hidden: false,
+    assetId, crop: defaultCrop(), adjust: defaultAdjust(),
+  };
+}
+function centredFrame(p: Project, w: number, h: number, at?: { x: number; y: number }): FrameRect {
+  const cx = at ? at.x : DOC_WIDTH / 2, cy = at ? at.y : p.canvas.height / 2;
+  return { x: cx - w / 2, y: cy - h / 2, w, h, rotation: 0 };
+}
+
+/** Items with the given ids in current z-order (bottom → top), filtered. */
+function inZOrder(p: Project, ids: string[], pred: (it: Item) => boolean = () => true): Item[] {
+  const set = new Set(ids);
+  return p.items.filter((it) => set.has(it.id) && pred(it));
+}
+
+function unionBounds(items: Item[]) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const it of items) {
+    const b = rotatedBounds(it.frame);
+    x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/** Arrange `items` (mutable, inside `p`) with the project's settings (optionally another template). Returns #not placed. */
+function arrangeInto(p: Project, items: Item[], template: Template = p.arrange.template): number {
+  if (!items.length) return 0;
+  const { gap, margin, fit, resizeCanvas } = p.arrange;
+  const res = arrangeFrames(items.map((it) => assetAspect(p, it.assetId)), canvasRect(p), { template, gap, margin, fit, resizeCanvas });
+  for (let i = 0; i < res.placed; i++) items[i].frame = res.frames[i];
+  if (resizeCanvas) p.canvas.height = res.height;
+  return items.length - res.placed;
+}
+
+function deepPatch(it: Item, patch: ItemPatch): void {
+  if (patch.frame) it.frame = { ...it.frame, ...patch.frame };
+  if (patch.style) {
+    const { shadow, ...rest } = patch.style;
+    it.style = { ...it.style, ...rest, shadow: { ...it.style.shadow, ...(shadow ?? {}) } };
+  }
+  if (patch.crop && it.crop) it.crop = { ...it.crop, ...patch.crop };
+  if (patch.adjust && it.adjust) it.adjust = { ...it.adjust, ...patch.adjust };
+  if (patch.text && it.text) it.text = { ...it.text, ...patch.text };
+  if (patch.shape && it.shape) it.shape = { ...it.shape, ...patch.shape };
+  if (patch.locked !== undefined) it.locked = patch.locked;
+  if (patch.hidden !== undefined) it.hidden = patch.hidden;
+}
+
+function cloneWithOffset(src: Item, d: number): Item {
+  const c = structuredClone(src) as Item;
+  c.id = newItemId();
+  c.frame = { ...c.frame, x: c.frame.x + d, y: c.frame.y + d };
+  return c;
 }
 
 export const actions = {
-  addAssets(assets: Omit<Asset, 'id'>[]): void {
-    const have = new Set(project.assets.map((a) => a.path));
-    const fresh: Omit<Asset, 'id'>[] = [];
-    for (const a of assets) {
-      if (have.has(a.path)) continue;
-      have.add(a.path);
-      fresh.push(a);
-    }
-    if (!fresh.length) return;
-    commit((p) => {
-      for (const a of fresh) {
-        const asset: Asset = { ...a, id: `a${nextAssetId++}` };
-        p.assets.push(asset);
-        p.items.push(newItem(asset.id));
-      }
-    });
-  },
-
-  toggleInclude(assetId: string): void {
-    if (!project.assets.some((a) => a.id === assetId)) return;
-    const idx = project.items.findIndex((it) => it.assetId === assetId);
-    if (idx >= 0) {
-      actions.removeItem(idx);
-      return;
-    }
-    commit((p) => { p.items.push(newItem(assetId)); });
-  },
-
-  insertAt(assetId: string, index: number): void {
-    if (!project.assets.some((a) => a.id === assetId)) return;
-    const from = project.items.findIndex((it) => it.assetId === assetId);
-    const n = project.items.length;
-    if (from >= 0) {
-      const to = Math.max(0, Math.min(n - 1, Math.floor(index)));
-      if (to === from) return;
-      const sel = ui.selected;
-      commit((p) => {
-        const [it] = p.items.splice(from, 1);
-        p.items.splice(to, 0, it);
-        return sel >= 0 ? moveIndex(sel, from, to) : sel;
-      });
-    } else {
-      const to = Math.max(0, Math.min(n, Math.floor(index)));
-      const sel = ui.selected;
-      commit((p) => {
-        p.items.splice(to, 0, newItem(assetId));
-        return sel >= 0 && sel >= to ? sel + 1 : sel;
-      });
-    }
-  },
-
-  swap(i: number, j: number): void {
-    const n = project.items.length;
-    if (i === j || i < 0 || j < 0 || i >= n || j >= n) return;
-    const sel = ui.selected;
-    commit((p) => {
-      [p.items[i], p.items[j]] = [p.items[j], p.items[i]];
-      return sel === i ? j : sel === j ? i : sel;
-    });
-  },
-
-  removeItem(i: number): void {
-    if (i < 0 || i >= project.items.length) return;
-    const sel = ui.selected;
-    ui = { ...ui, cropMode: false };
-    commit((p) => {
-      p.items.splice(i, 1);
-      if (sel === i) return Math.min(i, p.items.length - 1);
-      return sel > i ? sel - 1 : sel;
-    });
-  },
-
-  shuffle(rand: () => number = Math.random): void {
-    if (project.items.length < 2) return;
-    const selId = ui.selected >= 0 ? project.items[ui.selected]?.id : undefined;
-    commit((p) => {
-      const a = p.items;
-      for (let k = a.length - 1; k > 0; k--) {
-        const r = Math.min(k, Math.floor(rand() * (k + 1)));
-        [a[k], a[r]] = [a[r], a[k]];
-      }
-      return selId !== undefined ? a.findIndex((it) => it.id === selId) : ui.selected;
-    });
-  },
-
+  // ---------------------------------------------------------------- content
   /**
-   * `coalesce` (optional): `true` merges consecutive calls changing the same field(s) within 800 ms
-   * into one undo entry (key derived from the patch keys, e.g. 'arrange:gap'); a string uses that
-   * explicit key. Use for live numeric/colour inputs so one edit = one undo step.
+   * Adds assets to the tray (deduped by path) and one item per new photo. A path already in the tray reuses
+   * its asset and only gets an item if no item shows it yet. First photos of a collage are auto-arranged
+   * (auto rows); later ones cascade (or are centred at `at`). New items are selected.
    */
-  setArrange(patch: Partial<Project['arrange']>, coalesce?: boolean | string): void {
-    commit((p) => { p.arrange = { ...p.arrange, ...patch }; }, coalesceKey('arrange', patch, coalesce));
+  addAssets(assets: Omit<Asset, 'id'>[], at?: { x: number; y: number }): string[] {
+    const byPath = new Map(project.assets.map((a) => [a.path, a.id]));
+    const shown = new Set(project.items.map((it) => it.assetId));
+    const fresh: Asset[] = [];
+    const itemAssets: string[] = [];
+    for (const a of assets) {
+      let id = byPath.get(a.path);
+      if (id === undefined) {
+        id = newAssetId();
+        fresh.push({ ...a, id });
+        byPath.set(a.path, id);
+      }
+      if (shown.has(id)) continue;
+      shown.add(id);
+      itemAssets.push(id);
+    }
+    if (!fresh.length && !itemAssets.length) return [];
+    const newIds: string[] = [];
+    commit((p) => {
+      const hadPhotos = p.items.some((it) => it.kind === 'photo');
+      p.assets.push(...fresh);
+      const created = itemAssets.map((aid, i) => {
+        let frame = defaultPhotoFrame(assetAspect(p, aid), canvasRect(p), i);
+        if (at) frame = { ...frame, x: at.x - frame.w / 2 + STEP * i, y: at.y - frame.h / 2 + STEP * i };
+        return photoItem(aid, frame);
+      });
+      if (!hadPhotos) arrangeInto(p, created, 'auto-rows');
+      p.items.push(...created);
+      newIds.push(...created.map((it) => it.id));
+    }, undefined, selectOnly(newIds));
+    return newIds;
   },
 
-  /** `coalesce`: same semantics as in setArrange (derived key e.g. 'frame:shape'). */
-  setFrame(patch: Partial<Project['frame']>, coalesce?: boolean | string): void {
-    commit((p) => { p.frame = { ...p.frame, ...patch }; }, coalesceKey('frame', patch, coalesce));
+  placeAsset(assetId: string, x: number, y: number): string {
+    if (!getAsset(assetId)) return '';
+    const ids: string[] = [];
+    commit((p) => {
+      const f = defaultPhotoFrame(assetAspect(p, assetId), canvasRect(p), 0);
+      const it = photoItem(assetId, { ...f, x: x - f.w / 2, y: y - f.h / 2 });
+      ids.push(it.id);
+      p.items.push(it);
+    }, undefined, selectOnly(ids));
+    return ids[0];
+  },
+
+  replacePhoto(itemId: string, assetId: string): void {
+    const it = getItem(itemId);
+    if (!it || it.kind !== 'photo' || !getAsset(assetId)) return;
+    commit((p) => {
+      const t = p.items.find((x) => x.id === itemId)!;
+      t.assetId = assetId;
+      t.crop = defaultCrop();
+    });
+  },
+
+  relinkAsset(assetId: string, info: Omit<Asset, 'id'>): void {
+    if (!getAsset(assetId)) return;
+    commit((p) => {
+      const i = p.assets.findIndex((a) => a.id === assetId);
+      p.assets[i] = { ...info, id: assetId, missing: false };
+    });
+  },
+
+  removeAsset(assetId: string): void {
+    if (!getAsset(assetId)) return;
+    commit((p) => {
+      p.assets = p.assets.filter((a) => a.id !== assetId);
+      p.items = p.items.filter((it) => it.assetId !== assetId);
+    });
+  },
+
+  addText(at?: { x: number; y: number }): string {
+    const id = newItemId();
+    commit((p) => {
+      p.items.push({ id, kind: 'text', frame: centredFrame(p, 1200, 200, at), style: defaultStyle(), locked: false, hidden: false, text: defaultText() });
+    }, undefined, () => ({ selection: [id], editingText: id, cropItem: null }));
+    return id;
+  },
+
+  addShape(type: 'rect' | 'ellipse', at?: { x: number; y: number }): string {
+    const id = newItemId();
+    commit((p) => {
+      p.items.push({ id, kind: 'shape', frame: centredFrame(p, 800, 600, at), style: defaultStyle(), locked: false, hidden: false, shape: defaultShape(type) });
+    }, undefined, selectOnly([id]));
+    return id;
+  },
+
+  // ---------------------------------------------------------------- editing
+  updateItem(id: string, patch: ItemPatch, coalesce?: Coalesce): void {
+    if (!getItem(id)) return;
+    commit((p) => {
+      const it = p.items.find((x) => x.id === id)!;
+      deepPatch(it, patch);
+      if (patch.frame) it.frame = clampFrame(it.frame);
+    }, coalesceKey('updateItem', [id], keyPaths(patch), coalesce));
+  },
+
+  setFrames(updates: { id: string; frame: Partial<FrameRect> }[], coalesce?: Coalesce): void {
+    const valid = updates.filter((u) => getItem(u.id));
+    if (!valid.length) return;
+    const paths = valid.flatMap((u) => Object.keys(u.frame).map((k) => `frame.${k}`));
+    commit((p) => {
+      for (const u of valid) {
+        const it = p.items.find((x) => x.id === u.id)!;
+        it.frame = clampFrame({ ...it.frame, ...u.frame });
+      }
+    }, coalesceKey('setFrames', valid.map((u) => u.id), paths, coalesce));
+  },
+
+  remove(ids: string[]): void {
+    const set = new Set(ids);
+    if (!project.items.some((it) => set.has(it.id))) return;
+    commit((p) => { p.items = p.items.filter((it) => !set.has(it.id)); });
+  },
+
+  duplicate(ids: string[]): string[] {
+    const set = new Set(ids);
+    if (!project.items.some((it) => set.has(it.id))) return [];
+    const copies: string[] = [];
+    commit((p) => {
+      const out: Item[] = [];
+      for (const it of p.items) {
+        out.push(it);
+        if (set.has(it.id)) { const c = cloneWithOffset(it, STEP); copies.push(c.id); out.push(c); }
+      }
+      p.items = out;
+    }, undefined, selectOnly(copies));
+    return copies;
+  },
+
+  copy(ids: string[]): void {
+    clipboard = inZOrder(project, ids).map((it) => structuredClone(it) as Item);
+    pasteCount = 0;
+  },
+
+  /** Pastes the clipboard on top, offset +60 more per paste (photos whose asset was removed are skipped). */
+  paste(): string[] {
+    const assetIds = new Set(project.assets.map((a) => a.id));
+    const src = clipboard.filter((it) => it.kind !== 'photo' || (it.assetId !== undefined && assetIds.has(it.assetId)));
+    if (!src.length) return [];
+    pasteCount++;
+    const ids: string[] = [];
+    commit((p) => {
+      for (const it of src) { const c = cloneWithOffset(it, STEP * pasteCount); ids.push(c.id); p.items.push(c); }
+    }, undefined, selectOnly(ids));
+    return ids;
+  },
+
+  reorder(ids: string[], op: ZOp): void {
+    const set = new Set(ids);
+    const items = project.items;
+    let order: Item[];
+    if (op === 'front') order = [...items.filter((it) => !set.has(it.id)), ...items.filter((it) => set.has(it.id))];
+    else if (op === 'back') order = [...items.filter((it) => set.has(it.id)), ...items.filter((it) => !set.has(it.id))];
+    else {
+      order = [...items];
+      if (op === 'forward') {
+        for (let i = order.length - 2; i >= 0; i--)
+          if (set.has(order[i].id) && !set.has(order[i + 1].id)) [order[i], order[i + 1]] = [order[i + 1], order[i]];
+      } else {
+        for (let i = 1; i < order.length; i++)
+          if (set.has(order[i].id) && !set.has(order[i - 1].id)) [order[i], order[i - 1]] = [order[i - 1], order[i]];
+      }
+    }
+    const newIds = order.map((it) => it.id);
+    if (newIds.every((id, i) => id === items[i].id)) return;
+    commit((p) => {
+      const byId = new Map(p.items.map((it) => [it.id, it]));
+      p.items = newIds.map((id) => byId.get(id)!);
+    });
+  },
+
+  align(ids: string[], op: AlignOp): void {
+    const targets = inZOrder(project, ids, isFree);
+    if (!targets.length) return;
+    const ref = targets.length === 1 ? { x: 0, y: 0, w: DOC_WIDTH, h: project.canvas.height } : unionBounds(targets);
+    const moves = new Map<string, { dx: number; dy: number }>();
+    for (const it of targets) {
+      const b = rotatedBounds(it.frame);
+      let dx = 0, dy = 0;
+      if (op === 'left') dx = ref.x - b.x;
+      else if (op === 'right') dx = ref.x + ref.w - (b.x + b.w);
+      else if (op === 'hcenter') dx = ref.x + ref.w / 2 - (b.x + b.w / 2);
+      else if (op === 'top') dy = ref.y - b.y;
+      else if (op === 'bottom') dy = ref.y + ref.h - (b.y + b.h);
+      else dy = ref.y + ref.h / 2 - (b.y + b.h / 2);
+      if (dx || dy) moves.set(it.id, { dx, dy });
+    }
+    if (!moves.size) return;
+    commit((p) => {
+      for (const it of p.items) {
+        const m = moves.get(it.id);
+        if (m) it.frame = { ...it.frame, x: it.frame.x + m.dx, y: it.frame.y + m.dy };
+      }
+    });
+  },
+
+  distribute(ids: string[], axis: 'h' | 'v'): void {
+    const targets = inZOrder(project, ids, isFree);
+    if (targets.length < 3) return;
+    const h = axis === 'h';
+    const entries = targets.map((it) => {
+      const b = rotatedBounds(it.frame);
+      return { id: it.id, start: h ? b.x : b.y, size: h ? b.w : b.h };
+    }).sort((a, b) => (a.start + a.size / 2) - (b.start + b.size / 2));
+    const first = entries[0], last = entries[entries.length - 1];
+    const span = last.start + last.size - first.start;
+    const gap = (span - entries.reduce((s, e) => s + e.size, 0)) / (entries.length - 1);
+    const delta = new Map<string, number>();
+    let pos = first.start;
+    for (const e of entries) { delta.set(e.id, pos - e.start); pos += e.size + gap; }
+    if ([...delta.values()].every((d) => Math.abs(d) < 1e-9)) return;
+    commit((p) => {
+      for (const it of p.items) {
+        const d = delta.get(it.id);
+        if (d) it.frame = h ? { ...it.frame, x: it.frame.x + d } : { ...it.frame, y: it.frame.y + d };
+      }
+    });
+  },
+
+  fillCanvas(id: string): void {
+    if (!getItem(id)) return;
+    commit((p) => {
+      const i = p.items.findIndex((x) => x.id === id);
+      const [it] = p.items.splice(i, 1);
+      it.frame = { x: 0, y: 0, w: DOC_WIDTH, h: p.canvas.height, rotation: 0 };
+      p.items.unshift(it);
+    });
+  },
+
+  arrange(ids: string[] | null): void {
+    const isTarget = (it: Item) => it.kind === 'photo' && isFree(it);
+    const chosen = (ids === null ? project.items.filter(isTarget) : inZOrder(project, ids, isTarget)).map((it) => it.id);
+    if (!chosen.length) return;
+    let left = 0;
+    commit((p) => { left = arrangeInto(p, inZOrder(p, chosen)); }, undefined, () => ({
+      message: left === 0 ? null : left === 1
+        ? "1 photo didn't fit this grid — it was left where it was"
+        : `${left} photos didn't fit this grid — they were left where they were`,
+    }));
+  },
+
+  /** Uniformly scales/translates all items so the visible content plus margin spans the canvas width; height follows. */
+  fitCanvasToContent(): void {
+    const sized = (it: Item) => it.frame.w > 0 && it.frame.h > 0;
+    const visible = project.items.filter((it) => !it.hidden && sized(it));
+    if (!visible.length) return;
+    const m = project.arrange.margin;
+    const ref = fitCanvasToContent(visible.map((it) => it.frame), m, DOC_WIDTH);
+    const s = ref.frames[0].w / visible[0].frame.w;
+    const b = unionBounds(visible);
+    commit((p) => {
+      for (const it of p.items) {
+        if (!sized(it)) continue;
+        const f = it.frame;
+        const cx = m + (f.x + f.w / 2 - b.x) * s, cy = m + (f.y + f.h / 2 - b.y) * s;
+        const w = f.w * s, h = f.h * s;
+        it.frame = { x: cx - w / 2, y: cy - h / 2, w, h, rotation: f.rotation };
+        if (it.text) it.text = { ...it.text, fontSize: it.text.fontSize * s };
+      }
+      p.canvas.height = ref.height;
+    });
+  },
+
+  setCanvas(patch: Partial<Project['canvas']>, coalesce?: Coalesce): void {
+    commit((p) => {
+      p.canvas = { ...p.canvas, ...patch };
+      p.canvas.height = Math.max(MIN_SIZE, p.canvas.height);
+    }, coalesceKey('setCanvas', [], Object.keys(patch), coalesce));
+  },
+
+  setArrange(patch: Partial<Project['arrange']>): void {
+    project = { ...project, arrange: { ...project.arrange, ...patch } };
+    emit();
   },
 
   setExport(patch: Partial<Project['export']>): void {
@@ -214,31 +493,75 @@ export const actions = {
     emit();
   },
 
-  setCrop(i: number, crop: Partial<Crop>): void {
-    const it = project.items[i];
-    if (!it) return;
-    commit((p) => { p.items[i].crop = { ...p.items[i].crop, ...crop }; }, `crop:${it.id}`);
-  },
-
-  select(i: number): void {
-    const sel = i >= 0 && i < project.items.length ? i : -1;
-    const cropMode = sel === ui.selected ? ui.cropMode : false;
-    ui = { ...ui, selected: sel, cropMode: sel === -1 ? false : cropMode };
+  // ---------------------------------------------------------------- ui (not undoable)
+  select(ids: string[]): void {
+    const exist = new Set(project.items.map((it) => it.id));
+    const selection = [...new Set(ids)].filter((id) => exist.has(id));
+    ui = {
+      ...ui, selection,
+      cropItem: ui.cropItem && selection.includes(ui.cropItem) ? ui.cropItem : null,
+      editingText: ui.editingText && selection.includes(ui.editingText) ? ui.editingText : null,
+    };
     emit();
   },
 
-  setCropMode(on: boolean): void {
-    ui = { ...ui, cropMode: on && ui.selected >= 0 && ui.selected < project.items.length };
+  toggleSelect(id: string): void {
+    if (!getItem(id)) return;
+    actions.select(ui.selection.includes(id) ? ui.selection.filter((x) => x !== id) : [...ui.selection, id]);
+  },
+
+  selectAll(): void {
+    actions.select(project.items.filter(isFree).map((it) => it.id));
+  },
+
+  /** Enter (photo id) / leave (null) crop mode; entering also selects the photo. */
+  setCropItem(id: string | null): void {
+    if (id !== null && getItem(id)?.kind !== 'photo') return;
+    ui = { ...ui, cropItem: id, editingText: null, selection: id === null || ui.selection.includes(id) ? ui.selection : [id] };
     emit();
   },
 
+  setEditingText(id: string | null): void {
+    if (id !== null && getItem(id)?.kind !== 'text') return;
+    ui = { ...ui, editingText: id, cropItem: null, selection: id === null || ui.selection.includes(id) ? ui.selection : [id] };
+    emit();
+  },
+
+  clearMessage(): void {
+    if (ui.message === null) return;
+    ui = { ...ui, message: null };
+    emit();
+  },
+
+  // ---------------------------------------------------------------- file
   newProject(): void {
     resetState(defaultProject(), null);
     emit();
   },
 
-  loadProject(p: Project, path: string): void {
-    resetState(structuredClone(p) as Project, path);
+  /** normalizeProject + migration: photo items without a usable frame get auto-arranged. Clears history. */
+  loadProject(raw: unknown, path: string): void {
+    const src = (raw && typeof raw === 'object' ? structuredClone(raw) : {}) as Parameters<typeof normalizeProject>[0];
+    const p = normalizeProject(src);
+    // keep only known arrange keys / valid values (v1 files carried `mode` and other templates)
+    const d = defaultProject();
+    const a = p.arrange;
+    p.arrange = {
+      template: TEMPLATES.includes(a.template) ? a.template : d.arrange.template,
+      gap: Number.isFinite(a.gap) ? a.gap : d.arrange.gap,
+      margin: Number.isFinite(a.margin) ? a.margin : d.arrange.margin,
+      fit: a.fit === 'pad' ? 'pad' : 'fill',
+      resizeCanvas: typeof a.resizeCanvas === 'boolean' ? a.resizeCanvas : d.arrange.resizeCanvas,
+    };
+    if (!(p.canvas.height > 0)) p.canvas.height = d.canvas.height;
+    const unframed = p.items.filter((it) => it.kind === 'photo' && !(it.frame.w > 0 && it.frame.h > 0));
+    arrangeInto(p, unframed, 'auto-rows');
+    for (const it of p.items) {
+      if (it.frame.w > 0 && it.frame.h > 0) continue;
+      if (it.kind === 'text') it.frame = centredFrame(p, 1200, 200);
+      if (it.kind === 'shape') it.frame = centredFrame(p, 800, 600);
+    }
+    resetState(p, path);
     emit();
   },
 
@@ -248,26 +571,22 @@ export const actions = {
   },
 };
 
-function coalesceKey(scope: string, patch: object, c: boolean | string | undefined): string | undefined {
-  if (typeof c === 'string') return c;
-  return c ? `${scope}:${Object.keys(patch).sort().join(',')}` : undefined;
-}
-
 function resetState(p: Project, path: string | null): void {
   project = p;
-  ui = { selected: -1, cropMode: false, projectPath: path, dirty: false };
+  ui = freshUI(path);
   undoStack = [];
   redoStack = [];
   lastEdit = null;
-  layoutCache = null;
   nextAssetId = Math.max(nextAssetId, 1 + Math.max(0, ...p.assets.map((a) => idNum(a.id, 'a'))));
   nextItemId = Math.max(nextItemId, 1 + Math.max(0, ...p.items.map((it) => idNum(it.id, 'i'))));
 }
 
-/** Test helper: reset everything including id counters, listeners and clock. */
+/** Test helper: reset everything including id counters, clipboard, listeners and clock. */
 export function __resetForTests(): void {
   nextAssetId = 1;
   nextItemId = 1;
+  clipboard = [];
+  pasteCount = 0;
   resetState(defaultProject(), null);
   listeners.clear();
   now = () => Date.now();
