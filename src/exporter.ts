@@ -67,7 +67,7 @@ export function outputSize(p: Readonly<Project>, scope?: ExportScope): OutputInf
   return { region, k: r.longEdge / Math.max(region.w, region.h), w: r.w, h: r.h, longEdge: r.longEdge, ppi: r.ppi };
 }
 
-export interface BuildResult { layers: ExportLayer[]; skippedMissing: number; region: CanvasFrame; longEdge: number }
+export interface BuildResult { layers: ExportLayer[]; skippedMissing: number; region: CanvasFrame; longEdge: number; ppi: number | null }
 
 /**
  * Visible items bottom → top: photos → ExportPhoto (missing files skipped),
@@ -106,7 +106,7 @@ export async function buildLayers(
       onStep?.(++rasterDone, rasterTotal);
     }
   }
-  return { layers, skippedMissing, region, longEdge: o.longEdge };
+  return { layers, skippedMissing, region, longEdge: o.longEdge, ppi: o.ppi };
 }
 
 /** Builds the ExportRequest sent to the backend (or the clipboard-PNG path). */
@@ -114,7 +114,7 @@ export async function buildExportRequest(
   p: Readonly<Project>, ctx: RenderCtx, outPath: string, onStep?: (done: number, total: number) => void,
   opts: { scope?: ExportScope; toClipboard?: boolean } = {},
 ): Promise<{ req: ExportRequest; skippedMissing: number }> {
-  const { layers, skippedMissing, region, longEdge } = await buildLayers(p, ctx, onStep, opts.scope);
+  const { layers, skippedMissing, region, longEdge, ppi } = await buildLayers(p, ctx, onStep, opts.scope);
   const req: ExportRequest = {
     docWidth: region.w,
     docHeight: region.h,
@@ -122,6 +122,7 @@ export async function buildExportRequest(
     longEdge,
     format: opts.toClipboard ? 'png' : p.export.format,
     quality: p.export.quality,
+    ppi,
     outPath,
     layers,
   };

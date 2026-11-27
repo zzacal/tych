@@ -41,6 +41,8 @@ export interface ExportRequest {
   longEdge: number;     // output pixels of the longer side
   format: ExportFormat;
   quality: number;      // 1..100, jpeg
+  /** Resolution tag written into the file (JPEG JFIF density / PNG pHYs). Omitted/null = no density tag. */
+  ppi?: number | null;
   outPath: string;
   layers: ExportLayer[]; // bottom to top; hidden items omitted
   /** When true, Rust copies the rendered image to the system clipboard instead of (or in addition to, if outPath is non-empty) writing a file. */

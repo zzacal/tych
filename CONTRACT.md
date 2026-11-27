@@ -550,6 +550,15 @@ launch_file() -> string | null   // first CLI argument that is an existing file 
 | shell | `src/main.ts`, `src/menu.ts` (new), `src/api.ts`, `src/mock.ts`, `src/platform.ts`, `src/inspector.ts`, `src/toolbar.ts`, `src/exporter.ts`, `src/layers.ts`, `src/tray.ts`, `src/styles.css`, `index.html`, `README.md` |
 | rust | `src-tauri/**` (including `tauri.conf.json`, `capabilities/`, `Cargo.toml`) |
 
+## v7 — Export resolution tag (adds to v6)
+
+`ExportRequest` carries `ppi?: number | null` (Rust: `Option<f64>`, `#[serde(default)]`, so older request JSON
+still deserialises). It is the PPI resolved from the size spec (`resolveFor` / `OutputInfo.ppi`, non-null only for
+physical specs like `10in@300`) and is written into the output file as its resolution: JFIF density for JPEG,
+a `pHYs` chunk (pixels per metre, injected directly after IHDR) for PNG. Without it, print software reads the
+file as 72 dpi. `ppi` NEVER affects the pixel size — that stays `longEdge` alone. Values that are absent, ≤ 0
+or non-finite leave the file untagged, exactly as before.
+
 `src/model.ts`, `src/store.ts`, `src/arrange.ts`, `src/exportsize.ts`, `src/snapping.ts` and their tests have no owner
 in this pass: nobody edits them. If you believe one must change, stop and say so in your report.
 Same working-tree rules as v5: no commit / stash / reset / checkout, no `npm run tauri dev`, no `npm run tauri build`,

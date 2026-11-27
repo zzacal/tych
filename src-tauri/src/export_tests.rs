@@ -27,6 +27,7 @@ fn req(doc_w: f64, doc_h: f64, long_edge: u32, layers: Vec<ExportLayer>) -> Expo
         long_edge,
         format: ExportFormat::Png,
         quality: 90,
+        ppi: None,
         out_path: String::new(),
         layers,
         to_clipboard: false,
@@ -869,7 +870,7 @@ fn large_export_timing() {
     let t = std::time::Instant::now();
     let img = render(&r, |_, _| {}).unwrap();
     let t_render = t.elapsed();
-    encode_to_file(&img, r.format, 92, Path::new(&r.out_path)).unwrap();
+    encode_to_file(&img, r.format, 92, None, Path::new(&r.out_path)).unwrap();
     println!(
         "large export {}x{}: render {:?}, total incl. jpeg encode {:?}",
         img.width(),
@@ -1154,6 +1155,161 @@ fn normal_export_after_a_cancelled_one_still_works() {
     let res = export_cancellable(&r, |_, _| {}, || false).unwrap();
     assert_eq!(res.path, r.out_path);
     assert!(Path::new(&r.out_path).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v7: resolution (ppi) tagged in the output file
+// ---------------------------------------------------------------------------------------------------------------
+
+/// First `pHYs` chunk's (x_ppu, y_ppu, unit) and its byte offset, or None when the PNG has no pHYs.
+fn png_phys(bytes: &[u8]) -> Option<(u32, u32, u8, usize)> {
+    let mut i = 8; // skip the signature
+    while i + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let ty = &bytes[i + 4..i + 8];
+        if ty == b"pHYs" {
+            let d = &bytes[i + 8..i + 8 + len];
+            return Some((
+                u32::from_be_bytes(d[0..4].try_into().unwrap()),
+                u32::from_be_bytes(d[4..8].try_into().unwrap()),
+                d[8],
+                i,
+            ));
+        }
+        i += 12 + len;
+    }
+    None
+}
+
+/// JFIF density (unit, x, y) from the APP0 segment of a JPEG.
+fn jpeg_density(bytes: &[u8]) -> Option<(u8, u16, u16)> {
+    let i = bytes
+        .windows(5)
+        .position(|w| w == b"JFIF\0")
+        .filter(|i| i + 12 <= bytes.len())?;
+    let d = &bytes[i + 5..];
+    Some((
+        d[2],
+        u16::from_be_bytes([d[3], d[4]]),
+        u16::from_be_bytes([d[5], d[6]]),
+    ))
+}
+
+#[test]
+fn png_export_tags_ppi_as_a_phys_chunk_after_ihdr() {
+    let dir = temp_dir("ppi_png");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let base = render(
+        &req(300.0, 200.0, 600, vec![cell(0.0, 0.0, 300.0, 200.0, &a, 0.5)]),
+        |_, _| {},
+    )
+    .unwrap();
+
+    // Opaque (RGB) and transparent (RGBA) PNGs both get the tag, immediately after IHDR (offset 33).
+    for (name, transparent) in [("opaque.png", false), ("alpha.png", true)] {
+        let mut img = base.clone();
+        if transparent {
+            img.put_pixel(0, 0, Rgba([0, 0, 0, 0]));
+        }
+        let out = dir.join(name);
+        encode_to_file(&img, ExportFormat::Png, 90, Some(300.0), &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        // 300 dpi = 11811 pixels per metre, unit 1 = metre.
+        assert_eq!(png_phys(&bytes), Some((11811, 11811, 1, 33)), "{name}");
+        // Still a readable PNG of the right size and colour type.
+        let back = image::open(&out).unwrap();
+        assert_eq!((back.width(), back.height()), img.dimensions(), "{name}");
+        assert_eq!(
+            back.color().has_alpha(),
+            transparent,
+            "{name} colour type unchanged by the injection"
+        );
+        if transparent {
+            assert_eq!(back.to_rgba8().get_pixel(0, 0)[3], 0, "{name}");
+        }
+    }
+
+    // No ppi -> no pHYs chunk (byte-identical to the old behaviour), and the file still decodes.
+    let plain = dir.join("plain.png");
+    encode_to_file(&base, ExportFormat::Png, 90, None, &plain).unwrap();
+    assert_eq!(png_phys(&std::fs::read(&plain).unwrap()), None);
+    assert_eq!(image::open(&plain).unwrap().width(), base.width());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jpeg_export_tags_ppi_as_jfif_density() {
+    let dir = temp_dir("ppi_jpeg");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let img = render(
+        &req(300.0, 200.0, 600, vec![cell(0.0, 0.0, 300.0, 200.0, &a, 0.5)]),
+        |_, _| {},
+    )
+    .unwrap();
+
+    let out = dir.join("tagged.jpg");
+    encode_to_file(&img, ExportFormat::Jpeg, 92, Some(300.0), &out).unwrap();
+    // unit 1 = dots per inch
+    assert_eq!(
+        jpeg_density(&std::fs::read(&out).unwrap()),
+        Some((1, 300, 300))
+    );
+    assert_eq!(image::open(&out).unwrap().width(), img.width());
+
+    // Rounded to whole dpi, and clamped to the u16 JFIF field.
+    let out = dir.join("rounded.jpg");
+    encode_to_file(&img, ExportFormat::Jpeg, 92, Some(299.7), &out).unwrap();
+    assert_eq!(
+        jpeg_density(&std::fs::read(&out).unwrap()),
+        Some((1, 300, 300))
+    );
+    let out = dir.join("huge.jpg");
+    encode_to_file(&img, ExportFormat::Jpeg, 92, Some(1e9), &out).unwrap();
+    assert_eq!(
+        jpeg_density(&std::fs::read(&out).unwrap()),
+        Some((1, 65535, 65535))
+    );
+
+    // Nonsense or absent values leave the file untagged (JFIF unit 0 = no density information).
+    for bad in [Some(0.0), Some(-5.0), Some(f64::NAN), Some(f64::INFINITY), None] {
+        let out = dir.join("bad.jpg");
+        encode_to_file(&img, ExportFormat::Jpeg, 92, bad, &out).unwrap();
+        assert_eq!(
+            jpeg_density(&std::fs::read(&out).unwrap()).map(|d| d.0),
+            Some(0),
+            "{bad:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_passes_the_requests_ppi_through_to_the_file() {
+    let dir = temp_dir("ppi_request");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let mut r = req(300.0, 200.0, 600, vec![cell(0.0, 0.0, 300.0, 200.0, &a, 0.5)]);
+    r.ppi = Some(300.0);
+    r.out_path = dir.join("out.png").to_string_lossy().into_owned();
+    export_with(&r, |_, _| {}, |_| Ok(())).unwrap();
+    assert_eq!(
+        png_phys(&std::fs::read(&r.out_path).unwrap()).map(|p| p.0),
+        Some(11811)
+    );
+
+    // ppi is absent in older request JSON (serde default) and must not break deserialisation.
+    let mut json = serde_json::to_value(&r)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(json["ppi"], serde_json::json!(300.0));
+    json.remove("ppi");
+    let back: ExportRequest = serde_json::from_value(serde_json::Value::Object(json)).unwrap();
+    assert_eq!(back.ppi, None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

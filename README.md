@@ -18,6 +18,8 @@ What you can do:
 - Frame background: colour or transparent
 - Export PNG / JPEG sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
   Rendered from the original files (Rust); cancel an export/copy in progress from the toolbar button.
+  A physical size (`10in@300`) also tags the file's resolution (JPEG JFIF density / PNG `pHYs`), so print
+  software sees 300 dpi instead of assuming 72.
   Export size/format/quality are remembered across New projects (not when opening a project). Projects save
   as `.tych` (old `.tych.json` files still open). File menu keeps up to 8 recent projects, and the OS can
   launch tych directly on a project file. Save/open projects, undo/redo everything, crash recovery (autosave)

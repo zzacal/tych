@@ -6,7 +6,8 @@
 //! - `raster`: a PNG pre-rendered by the frontend (text/shapes), alpha-composited axis-aligned.
 //!
 //! Output formats: PNG, JPEG (quality honoured). PNG keeps alpha when the result has any transparency; JPEG
-//! flattens it onto white.
+//! flattens it onto white. When the request carries a `ppi`, the resolution is tagged in the file (JFIF
+//! density for JPEG, a `pHYs` chunk for PNG) so print software does not assume 72 dpi.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -179,6 +180,10 @@ pub struct ExportRequest {
     pub long_edge: u32,
     pub format: ExportFormat,
     pub quality: u8,
+    /// Resolution tag written into the file (JPEG JFIF density, PNG `pHYs`). `None` = no density tag,
+    /// which print software reads as 72 dpi. Does not affect the pixel size (that is `long_edge`).
+    #[serde(default)]
+    pub ppi: Option<f64>,
     pub out_path: String,
     pub layers: Vec<ExportLayer>,
     /// Put the rendered image on the system clipboard (also writes `out_path` when it is non-empty).
@@ -1150,23 +1155,126 @@ where
     Ok(canvas)
 }
 
+/// A valid `ppi` as whole pixels-per-inch, or `None` when absent / not a sane printable resolution.
+/// Capped at 65535 because the JFIF density field is a u16.
+fn density_dpi(ppi: Option<f64>) -> Option<u16> {
+    let p = ppi?;
+    (p.is_finite() && p >= 1.0).then(|| p.round().clamp(1.0, 65535.0) as u16)
+}
+
+/// CRC-32 (IEEE, as PNG uses). Only ever run over a 13-byte chunk, so the bitwise form is fine.
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xffff_ffffu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xedb8_8320
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+/// A PNG `pHYs` chunk declaring `dpi` in both axes (PNG stores pixels per metre).
+fn phys_chunk(dpi: u16) -> [u8; 21] {
+    let ppm = ((dpi as f64) / 0.0254).round().clamp(1.0, u32::MAX as f64) as u32;
+    let mut body = [0u8; 13];
+    body[..4].copy_from_slice(b"pHYs");
+    body[4..8].copy_from_slice(&ppm.to_be_bytes());
+    body[8..12].copy_from_slice(&ppm.to_be_bytes());
+    body[12] = 1; // unit: metre
+    let mut out = [0u8; 21];
+    out[..4].copy_from_slice(&9u32.to_be_bytes()); // data length (not incl. type/CRC)
+    out[4..17].copy_from_slice(&body);
+    out[17..].copy_from_slice(&crc32(&body).to_be_bytes());
+    out
+}
+
+const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+/// signature (8) + IHDR (4 len + 4 type + 13 data + 4 CRC)
+const PNG_HEADER_LEN: usize = 8 + 25;
+
+/// Streaming `Write` that injects a `pHYs` chunk straight after IHDR (where the spec requires it: after
+/// IHDR, before IDAT). Buffers only the 33-byte header, so memory is O(1) regardless of image size. If the
+/// stream does not start with a PNG signature + IHDR the bytes pass through untouched.
+struct PhysInjector<W: std::io::Write> {
+    inner: W,
+    phys: [u8; 21],
+    head: Vec<u8>,
+    done: bool,
+}
+
+impl<W: std::io::Write> PhysInjector<W> {
+    fn new(inner: W, dpi: u16) -> Self {
+        PhysInjector {
+            inner,
+            phys: phys_chunk(dpi),
+            head: Vec::with_capacity(PNG_HEADER_LEN),
+            done: false,
+        }
+    }
+
+    /// Flush the buffered header plus the pHYs chunk once the whole IHDR has arrived.
+    fn flush_head(&mut self) -> std::io::Result<()> {
+        let valid = self.head[..8] == PNG_SIG && &self.head[12..16] == b"IHDR";
+        self.inner.write_all(&self.head[..PNG_HEADER_LEN])?;
+        if valid {
+            self.inner.write_all(&self.phys)?;
+        }
+        let rest = self.head.split_off(PNG_HEADER_LEN);
+        self.head = Vec::new();
+        self.done = true;
+        self.inner.write_all(&rest)
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for PhysInjector<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.done {
+            return self.inner.write(buf);
+        }
+        self.head.extend_from_slice(buf);
+        if self.head.len() >= PNG_HEADER_LEN {
+            self.flush_head()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // A stream shorter than a PNG header is not a PNG we can tag; pass it through as-is.
+        if !self.done && !self.head.is_empty() {
+            let head = std::mem::take(&mut self.head);
+            self.done = true;
+            self.inner.write_all(&head)?;
+        }
+        self.inner.flush()
+    }
+}
+
 /// Encode to PNG or JPEG (quality clamped to 1..=100). If any pixel is not opaque, PNG is written as RGBA and
-/// JPEG is flattened onto white; otherwise RGB.
+/// JPEG is flattened onto white; otherwise RGB. `ppi` (when printable) is tagged as the file's resolution.
 pub fn encode_to_file(
     img: &RgbaImage,
     format: ExportFormat,
     quality: u8,
+    ppi: Option<f64>,
     out: &Path,
 ) -> Result<(), String> {
     use std::io::BufWriter;
     let has_alpha = img.pixels().any(|p| p[3] != 255);
+    let dpi = density_dpi(ppi);
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Cannot create folder {}: {e}", dir.display()))?;
     }
     let file =
         std::fs::File::create(out).map_err(|e| format!("Cannot write {}: {e}", out.display()))?;
-    let mut w = BufWriter::new(file);
+    let mut w_file = BufWriter::new(file);
+    // Holds the RGB copy alive while the PNG encoder borrows it.
+    let mut rgb: Option<RgbImage> = None;
     let res = match format {
         ExportFormat::Jpeg => {
             let rgb: RgbImage = if has_alpha {
@@ -1174,18 +1282,50 @@ pub fn encode_to_file(
             } else {
                 img.convert()
             };
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(1, 100))
-                .encode_image(&rgb)
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut w_file,
+                quality.clamp(1, 100),
+            );
+            if let Some(d) = dpi {
+                enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(d));
+            }
+            enc.encode_image(&rgb)
         }
-        ExportFormat::Png if has_alpha => img.write_to(&mut w, image::ImageFormat::Png),
         ExportFormat::Png => {
-            let rgb: RgbImage = img.convert();
-            rgb.write_to(&mut w, image::ImageFormat::Png)
+            // PngEncoder (unlike `write_to`) needs only `Write`, so it can go through PhysInjector.
+            use image::ImageEncoder as _;
+            let (bytes, ct): (&[u8], image::ExtendedColorType) = if has_alpha {
+                (img.as_raw(), image::ExtendedColorType::Rgba8)
+            } else {
+                rgb = Some(img.convert());
+                (
+                    rgb.as_ref().expect("just set").as_raw(),
+                    image::ExtendedColorType::Rgb8,
+                )
+            };
+            let (w, h) = img.dimensions();
+            match dpi {
+                Some(d) => {
+                    let mut inj = PhysInjector::new(&mut w_file, d);
+                    let r = image::codecs::png::PngEncoder::new(&mut inj).write_image(
+                        bytes,
+                        w,
+                        h,
+                        ct,
+                    );
+                    use std::io::Write;
+                    inj.flush().map_err(image::ImageError::IoError).and(r)
+                }
+                None => image::codecs::png::PngEncoder::new(&mut w_file)
+                    .write_image(bytes, w, h, ct),
+            }
         }
     };
     res.map_err(|e| format!("Cannot encode {}: {e}", out.display()))?;
+    drop(rgb);
     use std::io::Write;
-    w.flush()
+    w_file
+        .flush()
         .map_err(|e| format!("Cannot write {}: {e}", out.display()))
 }
 
@@ -1269,7 +1409,7 @@ where
         if is_cancelled() {
             return Err(crate::cancel::CANCELLED_ERR.into());
         }
-        encode_to_file(&img, req.format, req.quality, Path::new(&req.out_path))?;
+        encode_to_file(&img, req.format, req.quality, req.ppi, Path::new(&req.out_path))?;
     }
     if req.to_clipboard {
         if is_cancelled() {
