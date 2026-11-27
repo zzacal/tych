@@ -66,16 +66,21 @@ const FORMAT_EXT: Record<ExportFormat, { ext: string; name: string; exts: string
   jpeg: { ext: 'jpg', name: 'JPEG image', exts: ['jpg', 'jpeg'] },
 };
 
-export async function pickExportPath(format: ExportFormat): Promise<string | null> {
+/** `defaultName` (without a path) overrides the suggested file name, e.g. "calendar-2026.jpg" for sheet exports. */
+export async function pickExportPath(format: ExportFormat, defaultName?: string): Promise<string | null> {
   const f = FORMAT_EXT[format];
+  const suggested = defaultName || `collage.${f.ext}`;
   if (isTauri) {
-    const r = await save({ defaultPath: `collage.${f.ext}`, filters: [{ name: f.name, extensions: f.exts }] });
+    const r = await save({ defaultPath: suggested, filters: [{ name: f.name, extensions: f.exts }] });
     if (!r) return null;
     const hasExt = f.exts.some(e => r.toLowerCase().endsWith('.' + e));
     return hasExt ? r : `${r}.${f.ext}`;
   }
-  return `collage.${f.ext}`; // browser: downloaded under this name
+  return suggested; // browser: downloaded under this name
 }
+
+/** File extension used for an export format ('jpg' / 'png') — sheet exports build their own file names. */
+export const exportExt = (format: ExportFormat): string => FORMAT_EXT[format].ext;
 
 /** Ask before throwing away unsaved changes. */
 export async function confirmDiscard(msg = 'Discard unsaved changes?'): Promise<boolean> {

@@ -16,6 +16,14 @@ What you can do:
   neighbours, order by name/date/shuffle (in the Group section). Also straighten, same height/width/size
 - Layers panel (reorder, hide, lock, groups), align / distribute / straighten / make the same, copy/paste, z-order
 - Frame background: colour or transparent
+- **Stationery** — extendable printed layouts that bring their own sheets. First one: a **monthwise calendar**:
+  pick the media ratio, months per sheet (1, 2, 3, 4, 6 or 12) and the year, and you get that many sheets laid out
+  side by side with a generated, immutable date grid filling exactly half of every month (dates in day-of-week
+  columns, Monday start, one font for the whole calendar). The other half is yours — drop as many photos per month
+  as you like and arrange them with every normal tych tool. Thin cyan margin guides ("Margin guide px") sit inside
+  every sheet and photo area and photos snap to them; while you drag or resize, labels show the distance to the
+  sheet edges. "Export N sheets…" writes one file per sheet
+  (`calendar-2026-01.jpg`, `-02`, …): 12 JPEGs at 1 month per sheet, 6 at 2 months per sheet
 - Export PNG / JPEG sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
   Rendered from the original files (Rust); cancel an export/copy in progress from the toolbar button.
   A physical size (`10in@300`) also tags the file's resolution (JPEG JFIF density / PNG `pHYs`), so print
@@ -36,7 +44,9 @@ Prerequisites: Node 20+, Rust stable, and the Tauri system deps for your OS
 
 ```
 npm install
-npm run tauri dev       # desktop app with hot reload
+make run dev            # desktop app with hot reload; frees port 1420 from a leftover session and retries the
+                        # Windows build blocks first (scripts/dev.sh), so it starts every time
+npm run tauri dev       # the same without that safety net
 npm run dev             # UI only in a normal browser (mock backend: files via picker/drop, export downloads)
 npm test                # vitest: layout engine + store
 npm run typecheck
@@ -71,6 +81,8 @@ In dev builds `window.__tychDev = { store, actions, importPaths, api }` is avail
 ## Layout
 
 ```
+src/stationery/ printed-layout plugins: index.ts (registry + field descriptions the inspector renders),
+                calendar.ts (pure date + sheet maths). Add a product = one module + one registry entry
 src/            TypeScript UI: model.ts (types), arrange.ts (pure layout engine), store.ts (state + undo),
                 canvas.ts (Konva editor), main.ts/tray.ts/inspector.ts/toolbar.ts/menu.ts (shell),
                 api.ts (Rust IPC) + mock.ts (browser backend), platform.ts (dialogs, drops)

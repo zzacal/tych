@@ -47,8 +47,9 @@ import {
   rotatedBounds,
 } from './model';
 import type {
-  AlignOp, Asset, CanvasFrame, FitMode, FrameRect, Item, ItemPatch, LayoutGroup, Project, Template, ZOp,
+  AlignOp, Asset, CanvasFrame, FitMode, FrameRect, Item, ItemPatch, LayoutGroup, Project, Sheet, Template, ZOp,
 } from './model';
+import { getStationery, stationeryItemKinds } from './stationery';
 
 export interface UIState {
   selection: string[];          // item ids, in selection order
@@ -85,6 +86,7 @@ let lastEdit: { key: string; t: number } | null = null;
 let nextAssetId = 1;
 let nextItemId = 1;
 let nextGroupId = 1;
+let nextSheetId = 1;
 let clipboard: Item[] = [];
 let pasteCount = 0;
 /** Last duplicate delta (centre offset + rotation) and the copies it produced. Not undoable. */
@@ -103,6 +105,13 @@ export function getUI(): Readonly<UIState> { return ui; }
 export function getItem(id: string): Readonly<Item> | undefined { return project.items.find((it) => it.id === id); }
 export function getAsset(id: string): Readonly<Asset> | undefined { return project.assets.find((a) => a.id === id); }
 export function getGroup(id: string): Readonly<LayoutGroup> | undefined { return project.groups.find((g) => g.id === id); }
+export function getSheet(id: string): Readonly<Sheet> | undefined { return project.sheets.find((s) => s.id === id); }
+/** The current stationery's options, validated by its plugin (null = none / plugin not in this build). */
+export function getStationeryOptions(): Readonly<Record<string, unknown>> | null {
+  const st = project.stationery;
+  const def = st ? getStationery(st.kind) : undefined;
+  return st && def ? (def.normalize(st.options) as Record<string, unknown>) : null;
+}
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn);
   return () => { listeners.delete(fn); };
@@ -211,6 +220,10 @@ function roundGeometry(p: Project): void {
   for (const it of p.items) if (!isIntFrame(it.frame)) it.frame = intFrame(it.frame);
   const f = p.canvas.frame;
   if (f && ![f.x, f.y, f.w, f.h].every(Number.isInteger)) p.canvas.frame = intRect(f);
+  for (let i = 0; i < p.sheets.length; i++) {
+    const s = p.sheets[i];
+    if (![s.x, s.y, s.w, s.h].every(Number.isInteger)) p.sheets[i] = { ...s, ...intRect(s) };
+  }
 }
 const intRect = (f: CanvasFrame): CanvasFrame => ({ x: ri(f.x), y: ri(f.y), w: ri(f.w), h: ri(f.h) });
 /** Integer rect enclosing fractional edges (floor left/top, ceil right/bottom, 1e-6 tolerance). */
@@ -244,6 +257,7 @@ function idNum(id: unknown, prefix: string): number {
 const newItemId = () => `i${nextItemId++}`;
 const newAssetId = () => `a${nextAssetId++}`;
 const newGroupId = () => `g${nextGroupId++}`;
+const newSheetId = () => `s${nextSheetId++}`;
 
 /** Rect used when there is neither a frame nor content (first view / setFrameAspect on an empty collage). */
 const EMPTY_RECT: CanvasFrame = { x: 0, y: 0, w: ARRANGE_WIDTH, h: 2250 };
@@ -408,6 +422,7 @@ function deepPatch(it: Item, patch: ItemPatch): void {
   if (patch.crop && it.crop) it.crop = { ...it.crop, ...patch.crop };
   if (patch.adjust && it.adjust) it.adjust = { ...it.adjust, ...patch.adjust };
   if (patch.text && it.text) it.text = { ...it.text, ...patch.text };
+  if (patch.calendar && it.calendar) it.calendar = { ...it.calendar, ...patch.calendar };
   if (patch.fit !== undefined && it.kind === 'photo') it.fit = patch.fit;
   if (patch.locked !== undefined) it.locked = patch.locked;
   if (patch.hidden !== undefined) it.hidden = patch.hidden;
@@ -472,7 +487,8 @@ export const actions = {
     if (!fresh.length && !itemAssets.length) return [];
     const newIds: string[] = [];
     commit((p) => {
-      const hadPhotos = p.items.some((it) => it.kind === 'photo');
+      // A stationery project (sheets) never auto-arranges: the user places photos on the sheets themselves.
+      const hadPhotos = p.items.some((it) => it.kind === 'photo') || p.sheets.length > 0;
       p.assets.push(...fresh);
       const center = at ?? defaultCenter(p);
       const created = itemAssets.map((aid, i) => photoItem(aid, defaultPhotoFrame(assetAspect(p, aid), center, i)));
@@ -790,6 +806,77 @@ export const actions = {
     });
   },
 
+  // ---------------------------------------------------------------- stationery (v8)
+  /**
+   * Create or rebuild a stationery (sheets + the plugin's own items, e.g. a calendar's date grids). The user's
+   * photos and text are never touched or moved — only items of the plugin's own kinds are replaced, and they go
+   * on top so the dates stay readable over a full-bleed photo. Returns the number of sheets (0 = unknown plugin).
+   */
+  applyStationery(kind: string, rawOptions?: unknown): number {
+    const def = getStationery(kind);
+    if (!def) return 0;
+    const fallback = project.stationery?.kind === kind ? project.stationery.options : undefined;
+    const options = def.normalize(rawOptions ?? fallback);
+    const owned = new Set(def.itemKinds);
+    let sheets = 0;
+    commit((p) => {
+      const built = def.build(options, { sheetId: newSheetId, itemId: newItemId });
+      p.items = [...p.items.filter((it) => !owned.has(it.kind)), ...built.items];
+      p.sheets = built.sheets;
+      p.stationery = { kind, options: options as Record<string, unknown> };
+      sheets = built.sheets.length;
+    }, undefined, () => ({
+      selection: [], cropItem: null, editingText: null, editingFrame: false,
+      message: `${def.label}: ${sheets} sheet${sheets === 1 ? '' : 's'} — drop photos into the empty half of each sheet`,
+    }));
+    return sheets;
+  },
+
+  /**
+   * Change the current stationery's options. A field the plugin marks 'geometry' (year, ratio, months per sheet…)
+   * rebuilds the sheets and its items; a 'style' field (font, colour…) is patched into the existing items, so
+   * nothing the user arranged moves. No-op without a stationery or with an unknown plugin.
+   */
+  setStationeryOptions(patch: Record<string, unknown>, coalesce?: Coalesce): void {
+    const st = project.stationery;
+    const def = st ? getStationery(st.kind) : undefined;
+    if (!st || !def) return;
+    const cur = def.normalize(st.options) as Record<string, unknown>;
+    const next = def.normalize({ ...cur, ...patch }) as Record<string, unknown>;
+    const changed = Object.keys({ ...cur, ...patch }).filter((k) => next[k] !== cur[k]);
+    if (!changed.length) return;
+    // an unknown key is treated as geometry (rebuild) — never silently ignored
+    if (changed.some((k) => def.fields.find((f) => f.key === k)?.effect !== 'style')) {
+      actions.applyStationery(st.kind, next);
+      return;
+    }
+    const style = def.stylePatch(next);
+    const owned = new Set(def.itemKinds);
+    commit((p) => {
+      p.stationery = { kind: st.kind, options: next };
+      for (const it of p.items) if (owned.has(it.kind)) deepPatch(it, style);
+    }, coalesceKey('stationery', [], changed, coalesce));
+  },
+
+  /** Margin guide distance inside every sheet / free area (doc units, integer ≥ 0; 0 hides the guides). Undoable. */
+  setSheetMargin(margin: number, coalesce?: Coalesce): void {
+    const m = Number.isFinite(margin) ? Math.max(0, ri(margin)) : 0;
+    if (m === project.sheetMargin) return;
+    commit((p) => { p.sheetMargin = m; }, coalesceKey('setSheetMargin', [], ['sheetMargin'], coalesce));
+  },
+
+  /** Drop the sheets and the plugin's items. Photos and text stay exactly where they are. */
+  removeStationery(): void {
+    if (!project.stationery && !project.sheets.length) return;
+    const def = project.stationery ? getStationery(project.stationery.kind) : undefined;
+    const owned = new Set(def ? def.itemKinds : stationeryItemKinds());
+    commit((p) => {
+      p.items = p.items.filter((it) => !owned.has(it.kind));
+      p.sheets = [];
+      p.stationery = null;
+    });
+  },
+
   /** Rotation → 0 (about the centre). */
   straighten(ids: string[] | null): void {
     const targets = targetsOf(project, ids, canMove);
@@ -972,7 +1059,9 @@ export const actions = {
     for (const it of p.items) {
       if (it.frame.w > 0 && it.frame.h > 0) continue;
       if (it.kind === 'text') it.frame = centredFrame(p, 1200, 200);
+      if (it.kind === 'calendar') it.frame = centredFrame(p, 1200, 900);
     }
+    p.sheets = p.sheets.map((s) => ({ ...s, ...intRect(s) }));
     cleanGroups(p);
     resetState(p, path);
     if (shapesDropped > 0) {
@@ -997,6 +1086,7 @@ function resetState(p: Project, path: string | null): void {
   nextAssetId = Math.max(nextAssetId, 1 + Math.max(0, ...p.assets.map((a) => idNum(a.id, 'a'))));
   nextItemId = Math.max(nextItemId, 1 + Math.max(0, ...p.items.map((it) => idNum(it.id, 'i'))));
   nextGroupId = Math.max(nextGroupId, 1 + Math.max(0, ...p.groups.map((g) => idNum(g.id, 'g'))));
+  nextSheetId = Math.max(nextSheetId, 1 + Math.max(0, ...p.sheets.map((s) => idNum(s.id, 's'))));
 }
 
 /** Test helper: reset everything including id counters, clipboard, listeners, clock and random source. */
@@ -1004,6 +1094,7 @@ export function __resetForTests(): void {
   nextAssetId = 1;
   nextItemId = 1;
   nextGroupId = 1;
+  nextSheetId = 1;
   clipboard = [];
   pasteCount = 0;
   resetState(defaultProject(), null);

@@ -9,10 +9,14 @@ import { createLayers } from './layers';
 import { createInspector } from './inspector';
 import { createToolbar, TEMPLATES } from './toolbar';
 import * as menu from './menu';
-import { buildExportRequest, loadExportDefaults, outputSize, setSizeSpec, type ExportScope } from './exporter';
+import {
+  buildExportRequest, buildSheetRequest, loadExportDefaults, outputSize, setSizeSpec, sheetFileName,
+  type ExportScope,
+} from './exporter';
+import { getStationery } from './stationery';
 import { contentBounds, type Asset, type Project } from './model';
 import {
-  isTauri, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
+  isTauri, exportExt, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
   askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, requestWindowClose, setWindowTitle,
 } from './platform';
 import * as mockModule from './mock';
@@ -327,6 +331,54 @@ const exportSelection = () => {
   void exportImage(scope);
 };
 
+/**
+ * Stationery: one file per sheet (v8). The user picks one path, e.g. `…/calendar-2026.jpg`; the sheets are written
+ * next to it as `calendar-2026-01.jpg`, `-02`, … in sheet order. Each sheet is rendered on its own (region = the
+ * sheet rect, items clipped to it) and the size spec applies PER SHEET, so every file comes out the same size.
+ * Cancelling stops the whole run, leaving the files already written.
+ */
+async function exportSheets() {
+  if (exporting) return;
+  const p = getProject();
+  if (!p.sheets.length) { message('No sheets to export — create one in the Stationery section', { error: true }); return; }
+  const def = p.stationery ? getStationery(p.stationery.kind) : undefined;
+  const base = def && p.stationery ? def.exportBaseName(def.normalize(p.stationery.options)) : 'sheet';
+  const ext = exportExt(p.export.format);
+  const chosen = await pickExportPath(p.export.format, `${base}.${ext}`);
+  if (!chosen) return;
+  const cut = Math.max(chosen.lastIndexOf('/'), chosen.lastIndexOf('\\'));
+  const dot = chosen.lastIndexOf('.');
+  const stem = dot > cut ? chosen.slice(0, dot) : chosen;
+  const total = p.sheets.length;
+  exporting = true; updateChrome();
+  let done = 0, skipped = 0, cancelled = false, failed = '';
+  try {
+    for (let i = 0; i < total; i++) {
+      const sheet = getProject().sheets[i];
+      if (!sheet) break;
+      const outPath = sheetFileName(stem, i, total, ext);
+      message(`Exporting sheet ${i + 1}/${total} (${sheet.label})…`, { sticky: true });
+      try {
+        const { req, skippedMissing } = await buildSheetRequest(getProject(), renderCtx, sheet, outPath);
+        skipped += skippedMissing;
+        await api.exportCollage(req);
+        done++;
+      } catch (e) {
+        const msg = errText(e);
+        if (isCancelMsg(msg)) { cancelled = true; break; }
+        failed = `${sheet.label}: ${msg}`;
+        break;
+      }
+    }
+  } finally {
+    exporting = false; updateChrome();
+  }
+  const skip = skipped ? ` (${plural(skipped, 'missing photo')} left out)` : '';
+  if (cancelled) message(`Export cancelled — ${plural(done, 'sheet')} written${skip}`);
+  else if (failed) message(`Sheet export failed after ${plural(done, 'sheet')} — ${failed}`, { error: true });
+  else message(`Exported ${plural(done, 'sheet')} → ${stem}-01.${ext} …${skip}`, { error: skipped > 0 });
+}
+
 /** Copy the export (or the selection when there is one) to the clipboard as PNG. */
 async function copyPng(scope = selectionScope()) {
   if (exporting) return;
@@ -462,6 +514,7 @@ function statusLine() {
   const f = p.canvas.frame;
   const parts = [
     plural(p.items.length, 'item'),
+    ...(p.sheets.length ? [plural(p.sheets.length, 'sheet')] : []),
     f ? `frame ${Math.round(f.w)}×${Math.round(f.h)}`
       : o ? `no frame (export ${Math.round(o.region.w)}×${Math.round(o.region.h)})` : 'no frame',
   ];
@@ -492,7 +545,8 @@ createTray($('tray'), { stage: stageEl, canvas: () => canvas, relink: id => void
 createLayers($('layers'), { hover: id => canvas?.setHoverHighlight(id) });
 createInspector($('inspector'), {
   arrange: arrangeNow, replacePhoto: id => void replacePhoto(id),
-  exportImage: () => void exportImage(), exportSelection, copyPng: () => void copyPng(),
+  exportImage: () => void exportImage(), exportSelection, exportSheets: () => void exportSheets(),
+  copyPng: () => void copyPng(),
 });
 canvas = createCanvas(stageEl, { ...renderCtx, requestImage });
 
@@ -544,6 +598,7 @@ void menu.createAppMenu({
   addPhotos: () => void addPhotos(),
   exportImage: () => void exportImage(),
   exportSelection,
+  exportSheets: () => void exportSheets(),
   copyPng: () => void copyPng(),
   exit: requestWindowClose,
   undo, redo,
@@ -674,17 +729,21 @@ declare global {
     __tych?: {
       store: typeof store; actions: typeof actions; addFiles(files: File[]): Promise<void>;
       previewStats: typeof previewStats; readonly canvas: CanvasApi | null; renderCtx: RenderCtx; buildExportRequest: typeof buildExportRequest;
-      exportSelection(): void; copyPng(): Promise<void>; autosaveNow(): Promise<void>; mock: typeof mockModule;
+      exportSelection(): void; exportSheets(): Promise<void>; copyPng(): Promise<void>; autosaveNow(): Promise<void>;
+      buildSheetRequest: typeof buildSheetRequest; mock: typeof mockModule;
     };
   }
 }
 if (!isTauri) {
   window.__tych = {
     store, actions, addFiles: (files: File[]) => importPaths(registerFiles(files)), previewStats, renderCtx, buildExportRequest,
-    exportSelection, copyPng: () => copyPng(), autosaveNow: () => { autosavedRevision = -1; return autosaveTick(); }, mock: mockModule,
+    exportSelection, exportSheets: () => exportSheets(), buildSheetRequest, copyPng: () => copyPng(), autosaveNow: () => { autosavedRevision = -1; return autosaveTick(); }, mock: mockModule,
     get canvas() { return canvas; },
   };
 } else if (import.meta.env.DEV) {
   // Dev-only hook for automated testing inside the real Tauri webview (stripped from release builds).
-  (window as unknown as { __tychDev: unknown }).__tychDev = { store, actions, importPaths, api, renderCtx, buildExportRequest, get canvas() { return canvas; } };
+  (window as unknown as { __tychDev: unknown }).__tychDev = {
+    store, actions, importPaths, api, renderCtx, buildExportRequest, buildSheetRequest, exportSheets,
+    get canvas() { return canvas; },
+  };
 }

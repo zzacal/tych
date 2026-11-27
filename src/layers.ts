@@ -4,10 +4,11 @@
 // member) with an Ungroup button; hovering a row highlights the item on the canvas.
 import { actions, getProject, getUI, subscribe } from './store';
 import type { Item, LayoutGroup } from './model';
+import { MONTH_NAMES } from './stationery/calendar';
 
 const DRAG_THRESHOLD = 4;
 
-const KIND_LABEL: Record<Item['kind'], string> = { photo: 'Photo', text: 'Text' };
+const KIND_LABEL: Record<Item['kind'], string> = { photo: 'Photo', text: 'Text', calendar: 'Month' };
 
 export interface LayersOptions {
   /** Hovered item id (null when the pointer leaves the row). */
@@ -18,6 +19,11 @@ export function itemName(it: Readonly<Item>): string {
   if (it.kind === 'photo') {
     const a = getProject().assets.find(x => x.id === it.assetId);
     return a ? a.name : 'Photo';
+  }
+  // stationery: a calendar is named by the month it shows (its dates are immutable)
+  if (it.kind === 'calendar') {
+    const c = it.calendar;
+    return c ? `${MONTH_NAMES[c.month - 1]} ${c.year}` : 'Calendar';
   }
   const line = (it.text?.content ?? '').split('\n').map(s => s.trim()).find(s => s) ?? '';
   return line ? (line.length > 40 ? line.slice(0, 40) + '…' : line) : '(empty text)';

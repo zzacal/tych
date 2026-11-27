@@ -8,7 +8,7 @@
 /** Width used by Arrange when there is no frame (and for the first import). */
 export const ARRANGE_WIDTH = 3000;
 
-export type ItemKind = 'photo' | 'text';
+export type ItemKind = 'photo' | 'text' | 'calendar';
 export type Template = 'auto-rows' | 'grid-auto';
 export type FitMode = 'fill' | 'pad';
 /** How a photo sits in its own frame: cover = fills the frame (cropped), contain = whole photo visible (letterboxed). */
@@ -62,6 +62,20 @@ export interface TextProps {
   lineHeight: number;      // multiple of fontSize
 }
 
+/**
+ * A month grid (stationery item, v8). Its CONTENT is derived, never stored: the dates come from `year`/`month`
+ * and `weekStart`, so a calendar can never show a wrong date. Only presentation is editable (font, colour,
+ * heading), plus the frame like any other item. Layout maths: `src/stationery/calendar.ts` (monthGrid/gridLayout).
+ */
+export interface CalendarProps {
+  year: number;            // 1..9999
+  month: number;           // 1..12
+  weekStart: 0 | 1;        // 0 = Sunday, 1 = Monday (default)
+  fontFamily: string;      // one font for the whole calendar (see actions.setStationeryStyle)
+  color: string;
+  showTitle: boolean;      // month name + year heading above the grid
+}
+
 export interface Item {
   id: string;          // stable unique id ("i1", ...)
   kind: ItemKind;
@@ -77,6 +91,8 @@ export interface Item {
   adjust?: Adjust;
   // text only
   text?: TextProps;
+  // calendar only (stationery)
+  calendar?: CalendarProps;
 }
 
 /** Deep-partial patch for actions.updateItem (kind, id, assetId are not patchable — use replacePhoto). */
@@ -86,6 +102,8 @@ export interface ItemPatch {
   crop?: Partial<Crop>;
   adjust?: Partial<Adjust>;
   text?: Partial<TextProps>;
+  /** Presentation only — `year`/`month` are NOT patchable: a calendar's dates are derived and immutable. */
+  calendar?: Partial<Pick<CalendarProps, 'fontFamily' | 'color' | 'showTitle' | 'weekStart'>>;
   locked?: boolean;
   hidden?: boolean;
   fit?: PhotoFit;
@@ -107,6 +125,29 @@ export interface LayoutGroup {
 /** Optional export frame ("constrain the canvas"), axis-aligned, document units. */
 export interface CanvasFrame { x: number; y: number; w: number; h: number }
 
+/**
+ * One printable sheet of a stationery project (v8). Sheets tile the infinite workspace side by side; nothing about
+ * the normal editing model changes — a sheet is just a rectangle with a name. "Export sheets" walks them in order
+ * and writes one file per sheet (items are clipped to the sheet rect, exactly like the frame).
+ */
+export interface Sheet {
+  id: string;      // "s1", ...
+  label: string;   // shown above the sheet on the canvas and used in the exported file name
+  x: number; y: number; w: number; h: number;
+  /**
+   * The parts of the sheet the plugin leaves to the user (a calendar: the photo half of every month). Only used
+   * for the margin guides (sheetGuideBoxes), so each free area gets the same margin on all four sides.
+   */
+  areas?: { x: number; y: number; w: number; h: number }[];
+}
+
+/**
+ * What the stationery plugin produced, kept so the inspector can show / rebuild it.
+ * `kind` is a plugin id from the registry (`src/stationery/index.ts`); `options` is that plugin's own option
+ * object (validated by the plugin when read — an unknown kind is simply dropped on load).
+ */
+export interface StationeryState { kind: string; options: Record<string, unknown> }
+
 export interface Project {
   version: 3;
   canvas: {
@@ -119,6 +160,10 @@ export interface Project {
   assets: Asset[];   // everything in the tray (a photo can be used by several items)
   items: Item[];     // z-order: first = bottom, last = top
   groups: LayoutGroup[];
+  sheets: Sheet[];             // v8 stationery: [] = a normal single-surface collage
+  /** Margin guide distance (doc units) inside every sheet and free area; 0 = no guides. Not printed. */
+  sheetMargin: number;
+  stationery: StationeryState | null;   // v8: null = none
 }
 
 export function defaultProject(): Project {
@@ -130,6 +175,9 @@ export function defaultProject(): Project {
     assets: [],
     items: [],
     groups: [],
+    sheets: [],
+    sheetMargin: 100,
+    stationery: null,
   };
 }
 
@@ -140,9 +188,58 @@ export const defaultStyle = (): Style => ({ opacity: 1, borderWidth: 0, borderCo
 export const defaultText = (): TextProps => ({
   content: 'Text', fontFamily: 'Georgia', fontSize: 120, color: '#111111', bold: false, italic: false, align: 'center', lineHeight: 1.2,
 });
+export const defaultCalendar = (): CalendarProps => ({
+  year: new Date().getFullYear(), month: 1, weekStart: 1, fontFamily: 'Georgia', color: '#111111', showTitle: true,
+});
+/** Valid item kinds (anything else in a project file becomes a photo — see "Loading old files"). */
+const VALID_KINDS: ItemKind[] = ['photo', 'text', 'calendar'];
 /** Valid arrange/group templates (see "Loading old files" in CONTRACT.md: unknown → 'grid-auto'). */
 const VALID_TEMPLATES: Template[] = ['auto-rows', 'grid-auto'];
 const validTemplate = (t: unknown, fallback: Template): Template => (VALID_TEMPLATES.includes(t as Template) ? (t as Template) : fallback);
+
+const int = (v: unknown, lo: number, hi: number, fallback: number) =>
+  (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : fallback);
+
+/** Fill in / clamp a calendar's fields. year 1..9999, month 1..12; anything unusable falls back to the default. */
+export function normalizeCalendar(c: Partial<CalendarProps> | undefined): CalendarProps {
+  const d = defaultCalendar();
+  return {
+    year: int(c?.year, 1, 9999, d.year),
+    month: int(c?.month, 1, 12, d.month),
+    weekStart: c?.weekStart === 0 ? 0 : 1,
+    fontFamily: typeof c?.fontFamily === 'string' && c.fontFamily.trim() ? c.fontFamily : d.fontFamily,
+    color: typeof c?.color === 'string' && c.color ? c.color : d.color,
+    showTitle: typeof c?.showTitle === 'boolean' ? c.showTitle : d.showTitle,
+  };
+}
+
+/** Keep only well-formed sheets (finite rect, positive size); ids/labels are filled in when missing. */
+function normalizeSheets(raw: unknown): Sheet[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((s): s is Partial<Sheet> => !!s && typeof s === 'object')
+    .map((s, i) => {
+      const areas = (Array.isArray(s.areas) ? s.areas : [])
+        .filter((a) => !!a && [a.x, a.y, a.w, a.h].every(Number.isFinite) && a.w > 0 && a.h > 0)
+        .map((a) => ({ x: a.x, y: a.y, w: a.w, h: a.h }));
+      const sheet: Sheet = {
+        id: typeof s.id === 'string' && s.id ? s.id : `s${i + 1}`,
+        label: typeof s.label === 'string' ? s.label : `Sheet ${i + 1}`,
+        x: Number(s.x), y: Number(s.y), w: Number(s.w), h: Number(s.h),
+      };
+      if (areas.length) sheet.areas = areas;
+      return sheet;
+    })
+    .filter((s) => [s.x, s.y, s.w, s.h].every(Number.isFinite) && s.w > 0 && s.h > 0);
+}
+
+/** A stationery record survives only when it has a string kind and an object of options. */
+function normalizeStationery(raw: unknown): StationeryState | null {
+  const s = raw as Partial<StationeryState> | null | undefined;
+  if (!s || typeof s !== 'object' || typeof s.kind !== 'string' || !s.kind) return null;
+  const options = s.options && typeof s.options === 'object' && !Array.isArray(s.options) ? { ...s.options } : {};
+  return { kind: s.kind, options: options as Record<string, unknown> };
+}
 
 /**
  * Fill in fields missing from older/partial project files. Items without frames get w=h=0 (the store re-arranges
@@ -155,7 +252,7 @@ export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> 
   const items = (p.items ?? [])
     .filter((it) => (it as { kind?: string }).kind !== 'shape')
     .map((it, n) => {
-      const kind: ItemKind = it.kind ?? 'photo';
+      const kind: ItemKind = VALID_KINDS.includes(it.kind as ItemKind) ? (it.kind as ItemKind) : 'photo';
       const legacyLockPosition = !!(it as { lockPosition?: boolean }).lockPosition;
       const base: Item = {
         id: it.id ?? `i${n + 1}`, kind,
@@ -166,6 +263,7 @@ export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> 
       };
       if (kind === 'photo') { base.assetId = it.assetId; base.crop = { ...defaultCrop(), ...(it.crop ?? {}) }; base.fit = it.fit ?? 'cover'; base.adjust = { ...defaultAdjust(), ...(it.adjust ?? {}) }; }
       if (kind === 'text') base.text = { ...defaultText(), ...(it.text ?? {}) };
+      if (kind === 'calendar') base.calendar = normalizeCalendar(it.calendar);
       return base;
     });
   // v2 files had canvas {height, background} with an implicit 0..3000 wide canvas → becomes an explicit frame.
@@ -187,6 +285,9 @@ export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> 
     assets: p.assets ?? [],
     items,
     groups,
+    sheets: normalizeSheets((p as { sheets?: unknown }).sheets),
+    sheetMargin: int((p as { sheetMargin?: unknown }).sheetMargin, 0, 100000, d.sheetMargin),
+    stationery: normalizeStationery((p as { stationery?: unknown }).stationery),
   };
 }
 
@@ -244,9 +345,37 @@ export function contentBounds(items: readonly Item[]): CanvasFrame | null {
 export function exportRegion(p: Readonly<Project>): CanvasFrame | null {
   if (p.canvas.frame) return p.canvas.frame;
   const b = contentBounds(p.items);
-  if (!b) return null;
   const pad = p.canvas.padding;
-  return { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad };
+  // v8: with stationery sheets, "everything" means every whole sheet (an overview of the set), not just the
+  // bounds of the items lying on them. One file per sheet is the separate "Export sheets" path.
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  if (b) { x0 = b.x; y0 = b.y; x1 = b.x + b.w; y1 = b.y + b.h; }
+  for (const s of p.sheets) { x0 = Math.min(x0, s.x); y0 = Math.min(y0, s.y); x1 = Math.max(x1, s.x + s.w); y1 = Math.max(y1, s.y + s.h); }
+  if (x0 === Infinity) return null;
+  return { x: x0 - pad, y: y0 - pad, w: x1 - x0 + 2 * pad, h: y1 - y0 + 2 * pad };
+}
+
+/**
+ * Margin guides (v8): every sheet, and every free area on it, inset by `sheetMargin` on all four sides. They are
+ * drawn as thin non-printing lines and are snap targets, so photos dragged or resized near them land exactly on
+ * the margin. A rect too small to hold the margin twice gives no guide; identical rects are listed once.
+ */
+export function sheetGuideBoxes(p: Readonly<Pick<Project, 'sheets' | 'sheetMargin'>>): CanvasFrame[] {
+  const m = p.sheetMargin;
+  if (!(m > 0)) return [];
+  const out = new Map<string, CanvasFrame>();
+  const add = (r: { x: number; y: number; w: number; h: number }) => {
+    if (r.w <= 2 * m || r.h <= 2 * m) return;
+    const b = { x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m };
+    out.set(`${b.x},${b.y},${b.w},${b.h}`, b);
+  };
+  for (const s of p.sheets) { add(s); for (const a of s.areas ?? []) add(a); }
+  return [...out.values()];
+}
+
+/** The sheet whose rect contains the point (the first one, sheets never overlap), else null. */
+export function sheetAt(p: Readonly<Pick<Project, 'sheets'>>, x: number, y: number): Sheet | null {
+  return p.sheets.find((s) => x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h) ?? null;
 }
 
 /** Output pixel size for a region (same formula as the Rust export). */

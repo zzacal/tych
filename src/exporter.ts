@@ -4,7 +4,7 @@
 //     output size comes from a size spec ("3000", "2x", "4000w", "3000h", "10in@300", "25cm@300" — exportsize.ts).
 // Every layer is translated by (-region.x, -region.y) so the backend sees a region starting at 0,0.
 import type { ExportLayer, ExportRequest } from './api';
-import { defaultAdjust, defaultCrop, exportRegion, outputSizeFor, rotatedBounds, type CanvasFrame, type Item, type Project } from './model';
+import { defaultAdjust, defaultCrop, exportRegion, outputSizeFor, rotatedBounds, type CanvasFrame, type Item, type Project, type Sheet } from './model';
 import { rasterizeItem, type RenderCtx } from './render';
 import { sizeFor, type ResolvedSize } from './exportsize';
 
@@ -71,18 +71,14 @@ export interface BuildResult { layers: ExportLayer[]; skippedMissing: number; re
 
 /**
  * Visible items bottom → top: photos → ExportPhoto (missing files skipped),
- * text → rasterised at output scale → ExportRaster. Coordinates relative to the region origin.
+ * text / calendar → rasterised at output scale → ExportRaster. Coordinates relative to the region origin.
  */
-export async function buildLayers(
-  p: Readonly<Project>, ctx: RenderCtx, onStep?: (done: number, total: number) => void, scope?: ExportScope,
-): Promise<BuildResult> {
-  const o = outputSize(p, scope);
-  if (!o) throw new Error('Nothing to export');
-  const { k, region } = o;
+async function layersIn(
+  p: Readonly<Project>, ctx: RenderCtx, region: CanvasFrame, k: number, visible: readonly Item[],
+  onStep?: (done: number, total: number) => void,
+): Promise<{ layers: ExportLayer[]; skippedMissing: number }> {
   const ox = region.x, oy = region.y;
   const assets = new Map(p.assets.map(a => [a.id, a]));
-  const inScope = scope ? new Set(scope.ids) : null;
-  const visible = p.items.filter(it => !it.hidden && (!inScope || inScope.has(it.id)));
   const layers: ExportLayer[] = [];
   let skippedMissing = 0;
   const rasterTotal = visible.filter(it => it.kind !== 'photo').length;
@@ -106,7 +102,18 @@ export async function buildLayers(
       onStep?.(++rasterDone, rasterTotal);
     }
   }
-  return { layers, skippedMissing, region, longEdge: o.longEdge, ppi: o.ppi };
+  return { layers, skippedMissing };
+}
+
+export async function buildLayers(
+  p: Readonly<Project>, ctx: RenderCtx, onStep?: (done: number, total: number) => void, scope?: ExportScope,
+): Promise<BuildResult> {
+  const o = outputSize(p, scope);
+  if (!o) throw new Error('Nothing to export');
+  const inScope = scope ? new Set(scope.ids) : null;
+  const visible = p.items.filter(it => !it.hidden && (!inScope || inScope.has(it.id)));
+  const { layers, skippedMissing } = await layersIn(p, ctx, o.region, o.k, visible, onStep);
+  return { layers, skippedMissing, region: o.region, longEdge: o.longEdge, ppi: o.ppi };
 }
 
 /** Builds the ExportRequest sent to the backend (or the clipboard-PNG path). */
@@ -128,4 +135,53 @@ export async function buildExportRequest(
   };
   if (opts.toClipboard) req.toClipboard = true;
   return { skippedMissing, req };
+}
+
+// ----- stationery: one file per sheet (v8) -----
+
+/** Visible items that touch `rect` (rotated bounds overlap). The backend clips them to the sheet. */
+export function itemsOnSheet(p: Readonly<Project>, rect: { x: number; y: number; w: number; h: number }): Item[] {
+  return p.items.filter(it => {
+    if (it.hidden || it.frame.w <= 0 || it.frame.h <= 0) return false;
+    const b = rotatedBounds(it.frame);
+    return b.x < rect.x + rect.w && rect.x < b.x + b.w && b.y < rect.y + rect.h && rect.y < b.y + b.h;
+  });
+}
+
+/** Output pixel size of one sheet (the size spec is resolved against the SHEET, so every sheet matches). */
+export function sheetOutputSize(p: Readonly<Project>, sheet: Sheet): OutputInfo {
+  const region: CanvasFrame = { x: sheet.x, y: sheet.y, w: sheet.w, h: sheet.h };
+  const r = resolveFor(p, region);
+  return { region, k: r.longEdge / Math.max(region.w, region.h), w: r.w, h: r.h, longEdge: r.longEdge, ppi: r.ppi };
+}
+
+/**
+ * `index` (0-based) of the sheet's file name: `<base>-01.jpg`, `<base>-02.jpg`, … so the files sort like the
+ * sheets. Called by the shell; kept here so the naming lives next to the export logic.
+ */
+export function sheetFileName(base: string, index: number, total: number, ext: string): string {
+  const width = String(total).length;
+  return `${base}-${String(index + 1).padStart(width, '0')}.${ext}`;
+}
+
+/** The ExportRequest for one sheet: region = the sheet rect, every item that touches it, clipped by the backend. */
+export async function buildSheetRequest(
+  p: Readonly<Project>, ctx: RenderCtx, sheet: Sheet, outPath: string, onStep?: (done: number, total: number) => void,
+): Promise<{ req: ExportRequest; skippedMissing: number }> {
+  const o = sheetOutputSize(p, sheet);
+  const { layers, skippedMissing } = await layersIn(p, ctx, o.region, o.k, itemsOnSheet(p, o.region), onStep);
+  return {
+    skippedMissing,
+    req: {
+      docWidth: o.region.w,
+      docHeight: o.region.h,
+      background: p.canvas.background ?? 'transparent',
+      longEdge: o.longEdge,
+      format: p.export.format,
+      quality: p.export.quality,
+      ppi: o.ppi,
+      outPath,
+      layers,
+    },
+  };
 }

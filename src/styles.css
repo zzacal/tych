@@ -79,7 +79,7 @@ body.tray-dragging, body.tray-dragging * { cursor: grabbing !important; }
 }
 .layer:hover { background: #8881; }
 .layer.selected { background: var(--sel); border-color: var(--accent); }
-.layer .kind { flex: none; width: 36px; font-size: 10px; opacity: .7; }
+.layer .kind { flex: none; width: 36px; font-size: 10px; opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .layer .lname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .layer button { flex: none; font-size: 11px; padding: 0 4px; }
 .layer.is-hidden .lname, .layer.is-hidden .kind { opacity: .45; text-decoration: line-through; }

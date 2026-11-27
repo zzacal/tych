@@ -5,7 +5,7 @@
 // gutters / frame editing / crop mode / in-place text editing / view zoom+pan.
 // Owner: canvas worker. See CONTRACT.md § Canvas, § v3 Canvas and § v4 Canvas.
 import Konva from 'konva';
-import { contentBounds, exportRegion, photoPlacement, rotatedBounds } from './model';
+import { contentBounds, exportRegion, photoPlacement, rotatedBounds, sheetAt, sheetGuideBoxes } from './model';
 import type { CanvasFrame, FrameRect, Item, LayoutGroup } from './model';
 import { actions, getItem, getProject, getUI, subscribe } from './store';
 import { buildItemNode, localImageAttrs, updateItemNode, type RenderCtx } from './render';
@@ -50,6 +50,7 @@ interface Gutter { groupId: string; axis: 'x' | 'y'; at: number; lo: number; hi:
 const ACCENT = '#2b7cff';
 const GUIDE = '#ff00aa';
 const MEASURE = '#e5242b';
+const MARGIN_GUIDE = 'rgba(0,174,239,0.85)';   // sheet margin guides (cyan, the usual non-printing guide colour)
 const DISTANCE = '#5a7896';   // always-on spacing lines (neutral grey-blue)
 const DIMS = 'rgba(40,40,46,0.85)'; // live X,Y / W×H label
 const FIT_PAD = 48;
@@ -155,6 +156,8 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const docRoot = new Konva.Group({ listening: false });
   const checker = checkerCanvas();
   const frameBg = new Konva.Rect({ x: 0, y: 0, listening: false, visible: false });
+  // v8 stationery: the printable sheets, drawn behind every item (background + hairline border + name)
+  const sheetsGroup = new Konva.Group({ listening: false });
   const itemsGroup = new Konva.Group({ listening: false });
   const frameBox: Box = { x: 0, y: 0, w: 0, h: 0 };
   const dim = new Konva.Shape({
@@ -210,7 +213,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   });
   const ghostImg = new Konva.Image({ image: undefined, opacity: GHOST_OPACITY, listening: false });
   cropGhost.add(ghostImg);
-  docRoot.add(frameBg, itemsGroup, dim, frameBorder, cropDim, cropGhost);
+  docRoot.add(frameBg, sheetsGroup, itemsGroup, dim, frameBorder, cropDim, cropGhost);
   docLayer.add(docRoot);
 
   // --- ui layer: doc-space overlays (guides, outlines, gutters) + screen-space ones (transformer, marquee)
@@ -222,7 +225,9 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const hoverOutline = new Konva.Rect({ stroke: ACCENT, strokeWidth: 2, strokeScaleEnabled: false, listening: false, visible: false });
   // frame proxy: the node the frame Transformer edits (doc units, inside the view-transformed uiDoc)
   const frameProxy = new Konva.Rect({ x: 0, y: 0, width: 1, height: 1, listening: false, visible: false });
-  uiDoc.add(frameProxy, hoverOutline, gutters, cropOutline, dropOutline);
+  // v8: non-printing margin guides inside every sheet / free area (snap targets, see snapTargets)
+  const marginGuides = new Konva.Group({ listening: false });
+  uiDoc.add(frameProxy, marginGuides, hoverOutline, gutters, cropOutline, dropOutline);
   // snap / measure guides draw above the transformer handles (same view transform as uiDoc)
   const uiTop = new Konva.Group({ listening: false });
   uiTop.add(guides);
@@ -286,6 +291,8 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   let hoverGutter: Gutter | null = null;
   let measuring = false;
   let fitKey = '';
+  let sheetsKey = '';
+  let marginKey = '';
   let suppress = 0, pendingRender = false;
   let gesture = 0;
   let trKey = '';
@@ -308,10 +315,14 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const cb = contentBounds(p.items);
     if (cb) parts.push(cb);
     if (p.canvas.frame) parts.push(p.canvas.frame);
+    for (const s of p.sheets) parts.push({ x: s.x, y: s.y, w: s.w, h: s.h });
     return unionBox(parts) ?? EMPTY_FIT;
   }
   /** Auto-fit (while the user hasn't zoomed/panned) only when items are added/removed or the frame toggles. */
-  const currentFitKey = () => { const p = getProject(); return p.items.map(it => it.id).join(',') + '|' + (p.canvas.frame ? 1 : 0); };
+  const currentFitKey = () => {
+    const p = getProject();
+    return p.items.map(it => it.id).join(',') + '|' + (p.canvas.frame ? 1 : 0) + '|' + p.sheets.map(s => s.id).join(',');
+  };
   function fitTo(b: Box) {
     const cw = stage.width(), ch = stage.height();
     const W = Math.max(1, b.w), H = Math.max(1, b.h);
@@ -350,6 +361,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const cb = contentBounds(p.items);
     if (cb) parts.push(cb);
     if (p.canvas.frame) parts.push(p.canvas.frame);
+    for (const s of p.sheets) parts.push({ x: s.x, y: s.y, w: s.w, h: s.h });
     if (!parts.length) return false;
     const vp = viewportDoc();
     return !parts.some(b => intersects(b, vp));
@@ -500,6 +512,61 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     });
   }
 
+  /**
+   * v8 stationery: draw the printable sheets behind everything — background colour (or the transparency checker),
+   * a hairline border and the sheet name above it at a screen-constant size. Nodes are rebuilt only when the sheet
+   * list changes; panning / zooming just rescales the labels.
+   */
+  function syncSheets() {
+    const p = getProject();
+    const key = p.sheets.map(s => `${s.id}:${s.x},${s.y},${s.w},${s.h},${s.label}`).join('|') + `|${p.canvas.background ?? 'none'}`;
+    if (key !== sheetsKey) {
+      sheetsKey = key;
+      sheetsGroup.destroyChildren();
+      for (const s of p.sheets) {
+        const bg = new Konva.Rect({ name: 'sheet-bg', x: s.x, y: s.y, width: s.w, height: s.h, listening: false });
+        if (p.canvas.background) bg.setAttrs({ fill: p.canvas.background, fillPriority: 'color' });
+        else bg.setAttrs({ fillPriority: 'pattern', fillPatternImage: checker as unknown as HTMLImageElement, fillPatternRepeat: 'repeat' });
+        sheetsGroup.add(bg);
+        sheetsGroup.add(new Konva.Rect({
+          name: 'sheet-border', x: s.x, y: s.y, width: s.w, height: s.h,
+          stroke: 'rgba(0,0,0,0.35)', strokeWidth: 1, strokeScaleEnabled: false, listening: false,
+        }));
+        sheetsGroup.add(new Konva.Text({
+          name: 'sheet-label', text: s.label, x: s.x, y: s.y, fontSize: 12, fontFamily: 'system-ui, sans-serif', listening: false,
+        }));
+      }
+    }
+    // labels and the checker scale stay screen-constant
+    const k = 1 / view.scale;
+    for (const n of sheetsGroup.getChildren()) {
+      if (n.name() === 'sheet-label') {
+        const t = n as Konva.Text;
+        t.scale({ x: k, y: k });
+        t.offsetY(t.height() + 6);   // node units × k = doc units → a constant 6 px gap on screen
+        t.fill(dark?.matches ? '#e8e8e8' : '#333333');
+      } else if (n.name() === 'sheet-bg' && !p.canvas.background) {
+        (n as Konva.Rect).setAttrs({ fillPatternScaleX: k, fillPatternScaleY: k });
+      }
+    }
+    sheetsGroup.visible(p.sheets.length > 0);
+
+    // margin guides: thin cyan rectangles above the items (never exported), rebuilt only when they change
+    const boxes = sheetGuideBoxes(p);
+    const mKey = boxes.map(b => `${b.x},${b.y},${b.w},${b.h}`).join('|');
+    if (mKey !== marginKey) {
+      marginKey = mKey;
+      marginGuides.destroyChildren();
+      for (const b of boxes) {
+        marginGuides.add(new Konva.Rect({
+          x: b.x, y: b.y, width: b.w, height: b.h, stroke: MARGIN_GUIDE, strokeWidth: 1, strokeScaleEnabled: false,
+          fillEnabled: false, listening: false,
+        }));
+      }
+    }
+    marginGuides.visible(boxes.length > 0 && !getUI().cropItem);
+  }
+
   function render() {
     if (destroyed) return;
     const project = getProject();
@@ -527,7 +594,9 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       regionOutline.visible(false);
     } else {
       frameBg.visible(false); frameBorder.visible(false); dim.visible(false);
-      const reg = exportRegion(project);
+      // The dashed outline marks what "Export…" would write when there is no frame. With stationery sheets the
+      // sheets themselves are the export boundaries, so the outline would only be an unexplained extra line.
+      const reg = project.sheets.length ? null : exportRegion(project);
       if (reg) {
         regionOutline.setAttrs({
           x: Math.round(view.x + reg.x * view.scale) + 0.5, y: Math.round(view.y + reg.y * view.scale) + 0.5,
@@ -548,6 +617,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       frameTr.visible(false);
     }
 
+    syncSheets();
     reconcile(project.items, editor?.id ?? ui.editingText ?? null);
     syncTransformer(project.items);
 
@@ -609,7 +679,20 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       const b = rotatedBounds(it.frame);
       if (intersects(b, vp)) others.push(b);
     }
-    const f = withFrame ? p.canvas.frame : null;
+    // sheets snap like items, so photos line up with the printable edges; so do the margin guides inside them
+    for (const s of p.sheets) {
+      const b = { x: s.x, y: s.y, w: s.w, h: s.h };
+      if (intersects(b, vp)) others.push(b);
+    }
+    for (const b of sheetGuideBoxes(p)) if (intersects(b, vp)) others.push(b);
+    let f: Box | null = withFrame ? p.canvas.frame : null;
+    // Without a canvas frame, the sheet under the moving items stands in for it: the always-on distance markers
+    // then measure to that sheet's edges (spacing() only measures to a frame the box lies inside).
+    if (withFrame && !f && p.sheets.length && exclude.size) {
+      const moving = unionBox(p.items.filter(it => exclude.has(it.id) && !it.hidden).map(it => rotatedBounds(it.frame)));
+      const s = moving ? sheetAt(p, moving.x + moving.w / 2, moving.y + moving.h / 2) : null;
+      if (s) f = s;
+    }
     return { others, frame: f ? { x: f.x, y: f.y, w: f.w, h: f.h } : null };
   }
   const snapThreshold = () => SNAP_PX / view.scale;

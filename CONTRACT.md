@@ -564,6 +564,126 @@ in this pass: nobody edits them. If you believe one must change, stop and say so
 Same working-tree rules as v5: no commit / stash / reset / checkout, no `npm run tauri dev`, no `npm run tauri build`,
 no `make`.
 
+## v8 — Stationery: extensible printed layouts, starting with a monthwise calendar (adds to v7)
+
+A **stationery** is a self-contained plugin that generates printable **sheets** plus its own fixed items, and
+changes nothing else about tych: no mode, no new interaction, no special case in the editor. Once generated,
+everything it produced is ordinary tych content (selectable, movable, stylable, deletable) and the user fills the
+empty space with photos in the usual way. Calendars ship first; postcards / posters / paper ads are the same shape.
+
+### Model (`src/model.ts`)
+- `ItemKind = 'photo' | 'text' | 'calendar'`. Unknown kinds in a project file become `'photo'`.
+- `CalendarProps { year, month, weekStart: 0|1, fontFamily, color, showTitle }` on `Item.calendar`. The dates are
+  **derived, never stored** (`monthGrid(year, month, weekStart)`), so a grid can never show a wrong date.
+  `ItemPatch.calendar` exposes presentation only — `year` / `month` are NOT patchable.
+- `Sheet { id: 's1'…, label, x, y, w, h }` and `Project.sheets: Sheet[]` ([] = a normal collage).
+  Sheets tile the infinite workspace side by side; integer geometry like every other rect.
+- `Project.stationery: { kind, options } | null` records what generated them. `Project.version` stays **3**:
+  older files simply have `sheets: []` / `stationery: null`, and Rust (`project.rs`, untyped `serde_json::Value`)
+  passes both through unchanged.
+- `normalizeProject` repairs both: sheets need a finite, positive rect (bad ones are dropped), a stationery record
+  needs a string `kind` and an object `options`; an unknown `kind` is KEPT (its sheets still export) but cannot be
+  edited.
+
+### The plugin registry (`src/stationery/index.ts`)
+```ts
+interface StationeryDef<O> {
+  id; label; itemKinds: ItemKind[];       // kinds this plugin owns — only these are replaced/removed
+  fields: Field[];                        // the inspector builds its whole panel from this; no per-plugin UI code
+  defaults(): O; normalize(raw): O;
+  build(o, ids: { sheetId(); itemId() }): { sheets: Sheet[]; items: Item[] };
+  stylePatch(o): ItemPatch;               // applied in place when only 'style' fields changed
+  describe(o): string; exportBaseName(o): string;
+}
+Field = { key, label, kind: 'number'|'select'|'font'|'color'|'checkbox', effect: 'geometry'|'style', min?, max?, step?, options?, title? }
+```
+Adding a stationery = one module + one registry entry. Nothing else in the app may branch on a plugin id.
+
+### Calendar plugin (`src/stationery/calendar.ts`, pure: no DOM / store / Konva)
+- Options: `year`, `monthsPerSheet` (divisors of 12 only: 1, 2, 3, 4, 6, 12 → 12, 6, 4, 3, 2, 1 sheets),
+  `ratioW`/`ratioH` (the media aspect), `weekStart`, `fontFamily`, `color`, `showTitle`, `gridFirstHalf`.
+- Sheet size: long edge `SHEET_LONG = 3000` doc units from the ratio; sheets tiled `ceil(sqrt(n))` per row with a
+  gutter of 8 % of the long edge. One sheet per group of months, labelled "January" / "January–February" / the year.
+- A sheet is split into `monthsPerSheet` month cells by the rows × cols factorisation whose cell is closest to
+  square (`cellGrid`). Each cell is split across its **longer** axis and the date grid fills **exactly half** of it
+  (bottom of a portrait cell, right of a landscape one; `gridFirstHalf` flips it). The other half is left EMPTY —
+  the plugin never creates photo items.
+- Date maths is Sakamoto's `dayOfWeek` + an explicit leap rule, never `new Date()` (time zones / years < 100).
+  Week starts Monday by default; month and day names are English only.
+- `gridLayout(w, h, grid, showTitle)` returns the drawing geometry (heading, weekday row, hairline, one cell per
+  date), proportional to the item, and is used by BOTH the canvas preview and the export raster.
+
+### Store (`src/store.ts`)
+```
+applyStationery(kind, rawOptions?) -> number   // sheets created (0 = unknown plugin)
+setStationeryOptions(patch, coalesce?) -> void
+removeStationery() -> void
+getStationeryOptions() -> Readonly<Record<string, unknown>> | null
+getSheet(id) -> Readonly<Sheet> | undefined
+```
+- `applyStationery` is one undo step: it replaces `sheets`, deletes ONLY items of the plugin's own kinds and
+  appends the freshly built ones **on top** (so dates stay readable over a full-bleed photo). The user's photos and
+  text are never moved, resized or deleted. Selection / crop / text edit / frame edit are cleared.
+- `setStationeryOptions`: a changed field whose `effect` is `'style'` is patched into the existing owned items in
+  place (nothing moves); anything else — including an unknown key — rebuilds through `applyStationery`.
+- `removeStationery` drops the sheets, the record and the owned items; photos and text stay.
+- A project with sheets never auto-arranges an import (`addAssets` treats `sheets.length > 0` like "had photos").
+- Sheet ids continue after load (`s1`, `s2`, …) exactly like item / group ids.
+
+### Canvas (`src/canvas.ts`)
+Sheets are drawn behind every item: background colour (or the transparency checker), a 1 px hairline border and the
+sheet name above it at a screen-constant size. They join `fitBounds` / the offscreen check / the auto-fit key, and
+their edges and centres are snap targets like any item. No new interaction: sheets are not clickable or draggable.
+
+### Render (`src/render.ts`)
+`kind: 'calendar'` → a `Group 'cal'` of Konva.Texts (month heading, weekday row, hairline Rect, one Text per date)
+built from `monthGrid` + `gridLayout`. Rebuilt only when size / calendar props / shadow change, so dragging a grid
+never re-lays it out. Border and corner radius do not apply (photos only); opacity, shadow and rotation do.
+Export goes through the existing `rasterizeItem` path, so preview and output cannot drift apart.
+
+### Export (`src/exporter.ts`, `src/main.ts`)
+```
+itemsOnSheet(p, rect) -> Item[]            // visible items whose rotated bounds touch the sheet
+sheetOutputSize(p, sheet) -> OutputInfo    // the size spec resolved against THE SHEET
+sheetFileName(base, index, total, ext)     // '<base>-01.jpg', zero-padded to the sheet count
+buildSheetRequest(p, ctx, sheet, outPath, onStep?)
+```
+"Export sheets…" (inspector Stationery + Export sections, File menu) asks for ONE path, e.g. `…/calendar-2026.jpg`,
+and writes `calendar-2026-01.jpg`, `-02`, … in sheet order — 12 files for 1 month/sheet, 6 for 2 months/sheet.
+Each sheet is its own `ExportRequest` (region = the sheet rect, items clipped by the backend, `ppi` as in v7) and
+the size spec applies PER SHEET, so every file has the same pixel size. Cancel stops the run and keeps the files
+already written. No Rust change: it is N ordinary `export_collage` calls.
+
+### Shell (`src/inspector.ts`)
+- Nothing selected → a **Stationery** section between Canvas and Arrange: a Type select (None + every registered
+  plugin), the plugin's own fields rendered from `fields`, a one-line description, "Rebuild sheets" (puts the fixed
+  parts back on their halves) and "Export N sheets…". Choosing a type creates it immediately; choosing None removes it.
+- A selected calendar → a **Calendar** section: the month it shows ("dates are generated and cannot be edited"),
+  font, colour, month heading, week start. With a stationery present these edit the WHOLE calendar (one font for
+  the whole calendar, per the brief) via `setStationeryOptions`; an orphan grid is patched on its own.
+
+- **Font pickers** (Stationery, Calendar and Text sections) are one shared `<select>` listing every installed family
+  from `api.listFonts()` plus `serif` / `sans-serif` / `monospace` (the `FONTS` fallback until it answers or if it
+  fails). This replaces the v6 `<input list>`: a datalist only offers entries matching the text already in the
+  field, so a field holding "Georgia" appeared to offer one font. A font in use that is not installed stays listed.
+- With sheets present the dashed "implied export region" outline is not drawn (the sheets are the boundaries), and
+  `exportRegion` without a frame covers every whole sheet plus the content (+ padding), so "Export…" gives an
+  overview of the set.
+
+- **Margins** (`Project.sheetMargin`, doc units, default 100, `actions.setSheetMargin`, undoable; inspector
+  "Margin guide px" in the Stationery section while sheets exist):
+  - `Sheet.areas?` = the parts of a sheet the plugin leaves to the user (calendar: the photo half of each month).
+  - `sheetGuideBoxes(p)` = every sheet and every area inset by the margin on all four sides. The canvas draws them
+    as 1 px cyan non-printing lines above the items and adds them to the snap targets, so moving or resizing a
+    photo near one lands exactly on the margin. 0 = off; never exported.
+  - Distance markers: with no canvas frame, `snapTargets` passes the sheet under the moving items as the snapping
+    `frame`, so the existing always-on `spacing()` labels show the distance to that sheet's edges (and to the
+    nearest neighbour, e.g. the date grid) while dragging or resizing.
+
+### Definition of done for this pass
+`npx tsc --noEmit` clean, `npx vitest run` green (new: `src/stationery/calendar.test.ts`, `src/exportsheets.test.ts`,
+the `stationery (v8)` block in `src/store.test.ts`), `npm run build` clean. Rust is untouched by design.
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),

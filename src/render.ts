@@ -10,9 +10,13 @@
 //       Rect 'border'                 inner stroke, inset by bw/2
 //   text:
 //     Text 'text'                     Konva shadow on the glyphs
+//   calendar (stationery):
+//     Group  'cal'                    month heading + weekday row + one Text per date, rebuilt only when the
+//                                     item's size or calendar props change (dragging never rebuilds it)
 import Konva from 'konva';
 import { applyAdjustPixel, photoPlacement } from './model';
-import type { Adjust, Asset, Crop, FrameRect, Item, PhotoFit, Shadow } from './model';
+import type { Adjust, Asset, CalendarProps, Crop, FrameRect, Item, PhotoFit, Shadow } from './model';
+import { gridLayout, monthGrid } from './stationery/calendar';
 
 export interface RenderCtx {
   getImage(assetId: string): HTMLImageElement | undefined;
@@ -236,6 +240,10 @@ function buildChildren(group: Konva.Group, item: Item, state: GeoState) {
     group.add(new Konva.Text({ name: 'text', wrap: 'word', padding: 0 }));
     return;
   }
+  if (item.kind === 'calendar') {
+    group.add(new Konva.Group({ name: 'cal', listening: false }));
+    return;
+  }
   const content = makeContentGroup(state);
   content.add(
     new Konva.Rect({ name: 'placeholder', fill: PLACEHOLDER }),
@@ -249,6 +257,48 @@ function buildChildren(group: Konva.Group, item: Item, state: GeoState) {
 
 function kindKey(item: Item) {
   return item.kind;
+}
+
+// ---------------------------------------------------------------- calendar (stationery)
+
+/** Rebuild key: the grid is regenerated only when one of these changes (never while dragging). */
+const calKeyOf = (w: number, h: number, c: CalendarProps) =>
+  `${w}x${h}|${c.year}-${c.month}|${c.weekStart}|${c.fontFamily}|${c.color}|${c.showTitle}`;
+const calKeys = new WeakMap<Konva.Group, string>();
+
+/**
+ * Draw the month: heading, weekday row, hairline, one Text per date in its day-of-week column. Dates come from
+ * `stationery/calendar.ts`, so the preview and the exported raster are identical by construction.
+ */
+function updateCalendarNode(group: Konva.Group, item: Item, w: number, h: number, shadow: Shadow | null): void {
+  const c = item.calendar!;
+  const cal = group.findOne<Konva.Group>('.cal')!;
+  const key = calKeyOf(w, h, c) + (shadow ? `|s${shadow.color}${shadow.blur}${shadow.opacity}${shadow.offsetX},${shadow.offsetY}` : '');
+  if (calKeys.get(group) === key) return;
+  calKeys.set(group, key);
+  cal.destroyChildren();
+  const grid = monthGrid(c.year, c.month, c.weekStart);
+  const l = gridLayout(w, h, grid, c.showTitle);
+  const shadowAttrs = shadow
+    ? {
+      shadowEnabled: true, shadowColor: shadow.color, shadowBlur: shadow.blur, shadowOpacity: shadow.opacity,
+      shadowOffsetX: shadow.offsetX, shadowOffsetY: shadow.offsetY,
+    }
+    : { shadowEnabled: false };
+  const text = (x: number, y: number, width: number, height: number, t: string, fontSize: number, bold = false) =>
+    new Konva.Text({
+      x, y, width, height, text: t, fontSize, fontFamily: c.fontFamily, fill: c.color,
+      fontStyle: bold ? 'bold' : 'normal', align: 'center', verticalAlign: 'middle', listening: false, ...shadowAttrs,
+    });
+  if (l.title) cal.add(text(l.title.x, l.title.y, l.title.w, l.title.h, grid.title, l.title.fontSize, true));
+  for (const d of l.dayNames) cal.add(text(d.x, d.y, d.w, d.h, d.text, l.headerFontSize, true));
+  if (l.rule) {
+    cal.add(new Konva.Rect({
+      x: l.rule.x, y: l.rule.y - l.rule.thickness / 2, width: l.rule.w, height: l.rule.thickness,
+      fill: c.color, opacity: 0.35, listening: false,
+    }));
+  }
+  for (const cell of l.cells) cal.add(text(cell.x, cell.y, cell.w, cell.h, String(cell.day), l.dateFontSize));
 }
 
 // ---------------------------------------------------------------- public API
@@ -285,6 +335,11 @@ export function updateItemNode(group: Konva.Group, item: Item, ctx: RenderCtx): 
       shadowColor: shadow?.color ?? '#000', shadowBlur: shadow?.blur ?? 0, shadowOpacity: shadow?.opacity ?? 0,
       shadowOffsetX: shadow?.offsetX ?? 0, shadowOffsetY: shadow?.offsetY ?? 0,
     });
+    return;
+  }
+
+  if (item.kind === 'calendar') {
+    updateCalendarNode(group, item, w, h, shadow);
     return;
   }
 

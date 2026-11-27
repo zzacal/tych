@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  __resetForTests, __setNow, __setRandom, actions, canRedo, canUndo, getAsset, getGroup, getItem, getProject, getUI, redo, subscribe, undo,
+  __resetForTests, __setNow, __setRandom, actions, canRedo, canUndo, getAsset, getGroup, getItem, getProject, getStationeryOptions, getUI, redo, subscribe, undo,
 } from './store';
 import { mulberry32 } from './arrange';
-import { ARRANGE_WIDTH, contentBounds, defaultCrop, defaultProject, rotatedBounds } from './model';
+import { ARRANGE_WIDTH, contentBounds, defaultCrop, defaultProject, rotatedBounds, sheetAt, sheetGuideBoxes } from './model';
 import type { Asset, FrameRect } from './model';
 
 const asset = (n: number, w = 4000, h = 3000): Omit<Asset, 'id'> => ({ path: `/photos/${n}.jpg`, name: `${n}.jpg`, width: w, height: h });
@@ -1309,5 +1309,177 @@ describe('integer geometry', () => {
     expect(getGroup('g1')).toMatchObject({ gap: 10, margin: 0, region: { x: 10, y: 21, w: 811, h: 300 }, itemIds: ['i1', 'i2'] });
     expect(getItem('i1')!.groupId).toBe('g1');   // rounding on load does not detach
     expect(canUndo()).toBe(false);
+  });
+});
+
+describe('stationery (v8)', () => {
+  const sheets = () => getProject().sheets;
+  const grids = () => getProject().items.filter((it) => it.kind === 'calendar');
+
+  it('creates sheets and one immutable month grid per month, leaving photos alone', () => {
+    const [photo] = add(1);
+    const before = { ...frame(photo) };
+    const n = actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 1 });
+    expect(n).toBe(12);
+    expect(sheets()).toHaveLength(12);
+    expect(grids()).toHaveLength(12);
+    expect(grids().map((g) => g.calendar!.month)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(grids().every((g) => g.calendar!.year === 2026)).toBe(true);
+    expect(frame(photo)).toEqual(before);                  // the user's photo never moves
+    expect(getProject().items[getProject().items.length - 1].kind).toBe('calendar');  // grids on top
+    expect(getProject().stationery).toMatchObject({ kind: 'calendar-monthwise' });
+    expect(getUI().dirty).toBe(true);
+  });
+
+  it('months per sheet decides the number of sheets, months stay twelve', () => {
+    for (const [mps, count] of [[1, 12], [2, 6], [3, 4], [4, 3], [6, 2], [12, 1]] as const) {
+      __resetForTests();
+      actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: mps });
+      expect(sheets()).toHaveLength(count);
+      expect(grids()).toHaveLength(12);
+    }
+  });
+
+  it('each grid sits inside a sheet and covers half of its month cell', () => {
+    actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 2, ratioW: 2, ratioH: 3 });
+    const sheetArea = sheets()[0].w * sheets()[0].h;
+    for (const s of sheets()) {
+      const on = grids().filter((g) => g.frame.x >= s.x && g.frame.x < s.x + s.w && g.frame.y >= s.y && g.frame.y < s.y + s.h);
+      expect(on).toHaveLength(2);
+      const area = on.reduce((a, g) => a + g.frame.w * g.frame.h, 0);
+      close(area / sheetArea, 0.5, 0.01);
+    }
+  });
+
+  it('a geometry option rebuilds; a style option patches the grids in place', () => {
+    actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 1 });
+    const movedId = grids()[0].id;
+    actions.setFrames([{ id: movedId, frame: { x: 123, y: 456 } }]);
+    actions.setStationeryOptions({ fontFamily: 'Helvetica', color: '#ff0000' });
+    expect(frame(movedId)).toMatchObject({ x: 123, y: 456 });
+    expect(grids().every((g) => g.calendar!.fontFamily === 'Helvetica' && g.calendar!.color === '#ff0000')).toBe(true);
+    expect(getStationeryOptions()).toMatchObject({ fontFamily: 'Helvetica', color: '#ff0000' });
+    actions.setStationeryOptions({ year: 2027 });
+    expect(grids().every((g) => g.calendar!.year === 2027)).toBe(true);
+    expect(grids().every((g) => g.calendar!.fontFamily === 'Helvetica')).toBe(true);   // style is kept
+    expect(frame(grids()[0].id)).not.toMatchObject({ x: 123, y: 456 });
+    expect(sheets()).toHaveLength(12);
+  });
+
+  it('rebuilding replaces the grids without touching photos or duplicating ids', () => {
+    const [photo] = add(1);
+    actions.applyStationery('calendar-monthwise', { year: 2026 });
+    actions.applyStationery('calendar-monthwise', { year: 2026 });
+    expect(grids()).toHaveLength(12);
+    expect(new Set(getProject().items.map((it) => it.id)).size).toBe(getProject().items.length);
+    expect(new Set(sheets().map((s) => s.id)).size).toBe(12);
+    expect(getItem(photo)).toBeTruthy();
+  });
+
+  it('removing the stationery drops sheets and grids only', () => {
+    const [photo] = add(1);
+    actions.applyStationery('calendar-monthwise', { year: 2026 });
+    actions.removeStationery();
+    expect(sheets()).toEqual([]);
+    expect(grids()).toEqual([]);
+    expect(getProject().stationery).toBeNull();
+    expect(getItem(photo)).toBeTruthy();
+    expect(getStationeryOptions()).toBeNull();
+  });
+
+  it('is undoable in one step, both ways', () => {
+    add(1);
+    actions.applyStationery('calendar-monthwise', { year: 2026 });
+    undo();
+    expect(sheets()).toEqual([]);
+    expect(grids()).toEqual([]);
+    redo();
+    expect(sheets()).toHaveLength(12);
+    actions.removeStationery();
+    undo();
+    expect(sheets()).toHaveLength(12);
+    expect(grids()).toHaveLength(12);
+  });
+
+  it('ignores unknown plugins and no-op option changes', () => {
+    expect(actions.applyStationery('postcard-deluxe', {})).toBe(0);
+    expect(sheets()).toEqual([]);
+    actions.applyStationery('calendar-monthwise', { year: 2026 });
+    const n = getProject().items.length;
+    actions.setStationeryOptions({ year: 2026 });   // same value
+    expect(getProject().items.length).toBe(n);
+    actions.removeStationery();
+    actions.setStationeryOptions({ year: 2030 });   // nothing to change
+    expect(getProject().stationery).toBeNull();
+  });
+
+  it('never auto-arranges photos onto a stationery project', () => {
+    actions.applyStationery('calendar-monthwise', { year: 2026 });
+    const at = { x: 5000, y: 4000 };
+    const [a, b] = actions.addAssets([asset(1), asset(2)], at);
+    for (const id of [a, b]) {
+      const f = frame(id);
+      expect(Math.abs(f.x + f.w / 2 - at.x)).toBeLessThan(300);   // cascade near the drop point
+      expect(Math.abs(f.y + f.h / 2 - at.y)).toBeLessThan(300);
+    }
+  });
+
+  it('survives save / load, keeping dates, sheets and options', () => {
+    actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 3, fontFamily: 'Helvetica' });
+    const saved = JSON.parse(JSON.stringify(getProject()));
+    __resetForTests();
+    actions.loadProject(saved, '/cal.tych');
+    expect(sheets()).toHaveLength(4);
+    expect(grids()).toHaveLength(12);
+    expect(grids()[5].calendar).toMatchObject({ year: 2026, month: 6, fontFamily: 'Helvetica' });
+    expect(getStationeryOptions()).toMatchObject({ year: 2026, monthsPerSheet: 3 });
+    actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 3 });
+    expect(new Set(getProject().items.map((it) => it.id)).size).toBe(getProject().items.length);
+    expect(new Set(sheets().map((s) => s.id)).size).toBe(4);
+  });
+
+  it('margin guides: every sheet and photo area inset on all sides, snappable and undoable', () => {
+    actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 1, ratioW: 3, ratioH: 2 });
+    expect(getProject().sheetMargin).toBe(100);
+    const s = sheets()[0];
+    expect(s.areas).toEqual([{ x: 0, y: 0, w: 1500, h: 2000 }]);          // the photo half of January
+    let boxes = sheetGuideBoxes(getProject());
+    expect(boxes).toHaveLength(24);                                         // 12 sheets + 12 photo areas
+    expect(boxes).toContainEqual({ x: 100, y: 100, w: 2800, h: 1800 });     // sheet 1 inset
+    expect(boxes).toContainEqual({ x: 100, y: 100, w: 1300, h: 1800 });     // its photo half inset
+    actions.setSheetMargin(60.4);
+    expect(getProject().sheetMargin).toBe(60);
+    expect(sheetGuideBoxes(getProject())).toContainEqual({ x: 60, y: 60, w: 1380, h: 1880 });
+    undo();
+    expect(getProject().sheetMargin).toBe(100);
+    actions.setSheetMargin(0);
+    expect(sheetGuideBoxes(getProject())).toEqual([]);                      // 0 = off
+    actions.setSheetMargin(5000);                                           // larger than a sheet: nothing to draw
+    expect(sheetGuideBoxes(getProject())).toEqual([]);
+    // flipped layout: the photo area follows
+    actions.setSheetMargin(100);
+    actions.setStationeryOptions({ gridFirstHalf: true });
+    expect(sheets()[0].areas).toEqual([{ x: 1500, y: 0, w: 1500, h: 2000 }]);
+    // survives save / load
+    const saved = JSON.parse(JSON.stringify(getProject()));
+    __resetForTests();
+    actions.loadProject(saved, '/m.tych');
+    expect(getProject().sheetMargin).toBe(100);
+    expect(sheets()[0].areas).toEqual([{ x: 1500, y: 0, w: 1500, h: 2000 }]);
+    expect(sheetAt(getProject(), 10, 10)?.id).toBe(sheets()[0].id);
+    expect(sheetAt(getProject(), -50, 10)).toBeNull();
+  });
+
+  it('repairs broken sheets / stationery on load', () => {
+    actions.loadProject({
+      version: 3,
+      items: [{ id: 'i1', kind: 'calendar', frame: { x: 0, y: 0, w: 0, h: 0, rotation: 0 }, calendar: { year: 2026.4, month: 99 } }],
+      sheets: [{ id: 's1', label: 'January', x: 0.4, y: 0, w: 1000.6, h: 800 }, { id: 's2', label: 'bad', x: 0, y: 0, w: 0, h: 0 }, null],
+      stationery: { kind: 'calendar-monthwise', options: { year: 2026, monthsPerSheet: 7 } },
+    }, '/broken.tych');
+    expect(sheets()).toEqual([{ id: 's1', label: 'January', x: 0, y: 0, w: 1001, h: 800 }]);
+    expect(getItem('i1')!.calendar).toMatchObject({ year: 2026, month: 12 });
+    expect(getItem('i1')!.frame.w).toBeGreaterThan(0);          // a sizeless grid still gets a frame
+    expect(getStationeryOptions()!.monthsPerSheet).toBe(1);     // invalid value falls back
   });
 });

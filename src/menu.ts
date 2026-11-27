@@ -6,7 +6,7 @@ import { isTauri } from './platform';
 export interface MenuHandlers {
   newProject(): void; openProject(): void; openRecent(path: string): void; clearRecent(): void;
   save(): void; saveAs(): void; addPhotos(): void;
-  exportImage(): void; exportSelection(): void; copyPng(): void;
+  exportImage(): void; exportSelection(): void; exportSheets(): void; copyPng(): void;
   exit(): void;
   undo(): void; redo(): void; copySelection(): void; paste(): void; duplicate(): void; deleteSelection(): void; selectAll(): void;
   fitView(): void; zoom100(): void; zoomIn(): void; zoomOut(): void; fitSelection(): void;
@@ -63,6 +63,7 @@ export async function createAppMenu(handlers: MenuHandlers, recent: string[]): P
       await sep(),
       await mi('Export…', 'Ctrl+E', handlers.exportImage),
       await mi('Export Selection', 'Ctrl+Shift+E', handlers.exportSelection),
+      await mi('Export Sheets…', '', handlers.exportSheets),
       await mi('Copy as PNG', 'Ctrl+Shift+C', handlers.copyPng),
       await sep(),
       await mi('Exit', '', handlers.exit),

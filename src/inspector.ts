@@ -3,13 +3,17 @@
 //   selection        → Position, Style, (Photo | Text when every selected item is that kind), Group, Align
 // Controls are built once; render() only updates values and never touches the control that has focus,
 // so typing / dragging is not interrupted by store updates. Live edits are coalesced into one undo step.
-import { actions, getItem, getProject, getUI, subscribe, type ArrangeOrder, type GroupPatch } from './store';
+import {
+  actions, getItem, getProject, getStationeryOptions, getUI, subscribe, type ArrangeOrder, type GroupPatch,
+} from './store';
+import { getStationery, listStationery, type AnyStationeryDef } from './stationery';
+import { MONTH_NAMES } from './stationery/calendar';
 import {
   contentBounds, defaultCrop, exportRegion, rotatedBounds,
   type AlignOp, type ExportFormat, type FitMode, type Item, type ItemPatch, type LayoutGroup, type PhotoFit, type Template, type ZOp,
 } from './model';
 import { TEMPLATES } from './toolbar';
-import { getSizeSpec, outputSize, saveExportDefaults, setSizeSpec } from './exporter';
+import { getSizeSpec, outputSize, saveExportDefaults, setSizeSpec, sheetOutputSize } from './exporter';
 import {
   FRAME_PRESETS, describeSize, matchPreset, parseSizeSpec, presetRatio, presetSizeSpec, reshapeKeepArea, resolveSizeSpec,
   type FramePreset, type Orientation,
@@ -22,6 +26,8 @@ export interface InspectorHandlers {
   replacePhoto(itemId: string): void;
   exportImage(): void;
   exportSelection(): void;
+  /** Stationery: write one file per sheet. */
+  exportSheets(): void;
   copyPng(): void;
 }
 
@@ -144,6 +150,35 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     syncs.push(() => setVal(s, get()));
     return s;
   };
+
+  /**
+   * Font dropdown listing every installed family (api.listFonts; the built-in FONTS list until that answers or
+   * when it fails) followed by the generic families. A real <select>, not an <input list>: a datalist only
+   * offers the entries matching the text already in the field, so a field holding "Georgia" showed one font.
+   * A font in use that is not installed here stays selectable at the top; get() → null (mixed) shows blank.
+   */
+  let fontNames: string[] = [...FONTS];
+  const GENERIC_FONTS = ['serif', 'sans-serif', 'monospace'];
+  const fontPicker = (get: () => string | null, apply: (v: string) => void) => {
+    const s = h('select', {});
+    let filled = '';
+    s.addEventListener('change', () => { if (s.value) apply(s.value); });
+    syncs.push(() => {
+      const cur = get();
+      const all = [...new Set([...fontNames, ...GENERIC_FONTS])];
+      const names = [...(cur == null ? [''] : all.includes(cur) ? [] : [cur]), ...all];
+      const key = names.join('\n');
+      if (key !== filled) {
+        filled = key;
+        s.textContent = '';
+        s.append(...names.map(f => h('option', { value: f, textContent: f })));
+      }
+      setVal(s, cur ?? '');
+    });
+    return s;
+  };
+  void api.listFonts().then(list => { if (list?.length) { fontNames = list; render(); } })
+    .catch(() => { /* keep the fallback FONTS list */ });
 
   const first = () => selected()[0];
   const header = h('div', { className: 'sel-head' });
@@ -269,6 +304,73 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     padRow.title = f ? 'Padding applies only without a frame' : 'Space around the content in the export';
   });
 
+  // ----- Stationery (v8): printed products — the panel is built from the plugin's own field list -----
+  const secSt = section('Stationery');
+  const stDefs = listStationery();
+  const stKind = () => p0().stationery?.kind ?? '';
+  const stDef = () => getStationery(stKind());
+  const stOpt = (key: string) => getStationeryOptions()?.[key];
+  const stInfo = h('div', { className: 'hint' });
+  const stTypeSel = choice(
+    [['none', 'None'], ...stDefs.map((d: AnyStationeryDef) => [d.id, d.label] as [string, string])],
+    () => stKind() || 'none',
+    v => { if (v === 'none') actions.removeStationery(); else actions.applyStationery(v); },
+  );
+  const stTypeRow = row(secSt, 'Type', stTypeSel);
+  stTypeRow.title = 'A self-contained printed layout: it creates its own sheets and fixed parts, nothing else changes';
+  secSt.appendChild(stInfo);
+  /** Select values arrive as strings; a numeric-looking one is handed back to the plugin as a number. */
+  const unstring = (v: string): string | number => (v !== '' && Number.isFinite(Number(v)) ? Number(v) : v);
+  const stRows: { def: AnyStationeryDef; el: HTMLElement }[] = [];
+  for (const def of stDefs) {
+    for (const f of def.fields) {
+      const live = f.kind === 'number' || f.kind === 'color' || f.kind === 'font';
+      const get = () => (stKind() === def.id ? stOpt(f.key) : undefined);
+      const set = (v: unknown) => actions.setStationeryOptions({ [f.key]: v }, live ? `inspector:stationery:${f.key}` : false);
+      let el: HTMLElement;
+      if (f.kind === 'checkbox') {
+        el = check(f.label, () => !!get(), v => set(v));
+        secSt.appendChild(el);
+      } else {
+        let ctl: HTMLElement;
+        if (f.kind === 'number') {
+          ctl = num({ min: f.min, max: f.max, step: f.step, digits: 2 },
+            () => (typeof get() === 'number' ? get() as number : null), v => set(v));
+        } else if (f.kind === 'select') {
+          ctl = choice(f.options ?? [], () => String(get() ?? ''), v => set(unstring(v)));
+        } else if (f.kind === 'color') {
+          ctl = color(() => (typeof get() === 'string' ? get() as string : null), v => set(v));
+        } else {
+          ctl = fontPicker(() => (typeof get() === 'string' ? get() as string : null), v => set(v));
+        }
+        el = row(secSt, f.label, ctl);
+      }
+      if (f.title) el.title = f.title;
+      stRows.push({ def, el });
+    }
+  }
+  const marginNum = num({ min: 0, max: 1500, step: 10, digits: 0 }, () => p0().sheetMargin,
+    v => actions.setSheetMargin(Math.round(v), 'inspector:sheetMargin'));
+  const marginRow = row(secSt, 'Margin guide px', marginNum);
+  marginRow.title = 'Thin guide lines this far inside every sheet and photo area. Photos snap to them when moved or resized; '
+    + 'they are not printed. 0 = off. A sheet\u2019s long edge is 3000 px.';
+  const btnStRebuild = button('Rebuild sheets', () => { const k = stKind(); if (k) actions.applyStationery(k); },
+    'Put the fixed parts back on their half of every sheet (your photos are not touched)');
+  const btnStExport = button('Export sheets…', () => handlers.exportSheets(), 'Write one image file per sheet');
+  buttons(secSt, btnStRebuild, btnStExport);
+  syncs.push(() => {
+    const def = stDef(), p = p0();
+    const o = getStationeryOptions();
+    for (const r of stRows) r.el.hidden = !def || r.def.id !== def.id;
+    if (def && o) stInfo.textContent = `${def.describe(o)} · drop photos into the empty half of each sheet`;
+    else if (p.stationery) stInfo.textContent = `“${p.stationery.kind}” is not available in this build — its sheets still export`;
+    else stInfo.textContent = 'Fixed layouts that make their own sheets (a calendar’s dates are generated and cannot be edited).';
+    btnStRebuild.hidden = !def;
+    marginRow.hidden = !p.sheets.length;
+    btnStExport.disabled = !p.sheets.length;
+    btnStExport.textContent = p.sheets.length ? `Export ${p.sheets.length} sheets…` : 'Export sheets…';
+  });
+
   // ----- Arrange -----
   const secArrange = section('Arrange');
   row(secArrange, 'Template', choice(TEMPLATES, () => p0().arrange.template, v => actions.setArrange({ template: v as Template })));
@@ -323,7 +425,13 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
       return 'error' in r ? r.error : `${label} ${describeSize(r)}`;
     };
     const full = line(outputSize(p), p.canvas.frame ? 'Frame' : 'All');
-    sizeOut.textContent = scope ? `${full}\n${line(outputSize(p, scope), 'Selection')}` : full;
+    const lines = [full];
+    if (scope) lines.push(line(outputSize(p, scope), 'Selection'));
+    if (p.sheets.length) {
+      const o = sheetOutputSize(p, p.sheets[0]);
+      lines.push(`Each sheet ${Math.round(o.region.w)}\u00d7${Math.round(o.region.h)} \u2192 ${o.w}\u00d7${o.h} px \u00d7 ${p.sheets.length}`);
+    }
+    sizeOut.textContent = lines.join('\n');
     sizeOut.classList.toggle('missing', 'error' in spec || /Too large|at least/.test(sizeOut.textContent));
   });
   row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG']], () => p0().export.format, v => {
@@ -338,8 +446,11 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const btnExport = button('Export…', () => handlers.exportImage(), 'Export the frame (or everything when there is no frame) — Ctrl+E');
   const btnExportSel = button('Export selection', () => handlers.exportSelection(), 'Export only the selected items, cropped to their bounds (frame ignored) — Ctrl+Shift+E');
   const btnCopy = button('Copy as PNG', () => handlers.copyPng(), 'Copy the export (or the selection) to the clipboard as PNG — Ctrl+Shift+C');
+  const btnSheets = button('Export sheets…', () => handlers.exportSheets(),
+    'Stationery: one file per sheet, named <base>-01, -02, … (the size above applies to each sheet)');
   buttons(secExport, btnExport);
   buttons(secExport, btnExportSel);
+  buttons(secExport, btnSheets);
   buttons(secExport, btnCopy);
   syncs.push(() => {
     const p = p0();
@@ -348,6 +459,8 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     btnExportSel.disabled = !getUI().selection.length || !outputSize(p, { ids: getUI().selection.slice() });
     btnCopy.disabled = !outputSize(p, scopeNow());
     btnCopy.textContent = scopeNow() ? 'Copy selection as PNG' : 'Copy as PNG';
+    btnSheets.hidden = !p.sheets.length;
+    btnSheets.textContent = `Export ${p.sheets.length} sheets…`;
   });
 
   // ===================== selection =====================
@@ -415,8 +528,8 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   row(shBox, 'Offset Y px', num({ min: -2000, max: 2000, digits: 0 }, () => sh()?.offsetY ?? null, v => patchAll('sy', true, () => ({ style: { shadow: { offsetY: v } } }))));
   syncs.push(() => {
     const s = selected();
-    bwRow.hidden = s.every(i => i.kind === 'text');
-    radRow.hidden = s.every(i => i.kind === 'text');
+    bwRow.hidden = !s.some(i => i.kind === 'photo');     // border / radius are drawn for photos only
+    radRow.hidden = !s.some(i => i.kind === 'photo');
     shBox.hidden = !sh()?.enabled;
   });
 
@@ -506,20 +619,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   syncs.push(() => setVal(content, tx()?.content ?? ''));
   const contentRow = h('div', { className: 'textrow' }, content);
   secText.appendChild(contentRow);
-  const listId = 'font-list';
-  const fontInp = h('input', { type: 'text', spellcheck: false });
-  fontInp.setAttribute('list', listId);
-  const dl = h('datalist', { id: listId }, ...FONTS.map(f => h('option', { value: f })));
-  // Replace the fallback list with the installed fonts (+ generic families) once, at startup.
-  void api.listFonts().then(list => {
-    if (!list?.length) return;
-    const names = [...new Set([...list, 'serif', 'sans-serif', 'monospace'])];
-    dl.textContent = '';
-    dl.append(...names.map(f => h('option', { value: f })));
-  }).catch(() => { /* keep the fallback FONTS list */ });
-  fontInp.addEventListener('input', () => { const v = fontInp.value.trim(); if (v) patchAll('font', true, () => ({ text: { fontFamily: v } }), isText); });
-  syncs.push(() => setVal(fontInp, tx()?.fontFamily ?? ''));
-  row(secText, 'Font', fontInp, dl);
+  // null (blank) when the selected texts use different fonts
+  const textFont = () => { const fs = new Set(selected().filter(isText).map(i => i.text!.fontFamily)); return fs.size === 1 ? [...fs][0] : null; };
+  row(secText, 'Font', fontPicker(textFont, v => patchAll('font', false, () => ({ text: { fontFamily: v } }), isText)));
   row(secText, 'Size px', num({ min: 1, max: 5000, digits: 0 }, () => tx()?.fontSize ?? null, v => patchAll('fs', true, () => ({ text: { fontSize: v } }), isText)));
   row(secText, 'Colour', color(() => tx()?.color ?? null, v => patchAll('tc', true, () => ({ text: { color: v } }), isText)));
   secText.appendChild(h('div', { className: 'checks' },
@@ -529,6 +631,35 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     v => patchAll('align', false, () => ({ text: { align: v as 'left' | 'center' | 'right' } }), isText)));
   row(secText, 'Line height', num({ min: 0.5, max: 5, step: 0.05, digits: 2 }, () => tx()?.lineHeight ?? null, v => patchAll('lh', true, () => ({ text: { lineHeight: v } }), isText)));
   syncs.push(() => { contentRow.hidden = selected().length !== 1; });
+
+  // ----- Calendar (stationery item; its dates are generated and immutable) -----
+  const secCal = section('Calendar');
+  const isCal = (it: Readonly<Item>) => it.kind === 'calendar';
+  const cal = () => first()?.calendar;
+  const calInfo = h('div', { className: 'hint' });
+  secCal.appendChild(calInfo);
+  /**
+   * Presentation edits go through the stationery when there is one, so ONE font / colour / heading setting applies
+   * to the whole calendar (the user's requirement); a stray grid from an older file is patched on its own.
+   */
+  const calSet = (patch: Record<string, unknown>, key: string, live: boolean) => {
+    if (p0().stationery) { actions.setStationeryOptions(patch, live ? `inspector:cal:${key}` : false); return; }
+    patchAll(key, live, () => ({ calendar: patch as ItemPatch['calendar'] }), isCal);
+  };
+  const calFontRow = row(secCal, 'Font', fontPicker(() => cal()?.fontFamily ?? null, v => calSet({ fontFamily: v }, 'font', false)));
+  calFontRow.title = 'One font for the whole calendar';
+  row(secCal, 'Colour', color(() => cal()?.color ?? null, v => calSet({ color: v }, 'color', true)));
+  secCal.appendChild(check('Month heading', () => !!cal()?.showTitle, v => calSet({ showTitle: v }, 'title', false)));
+  row(secCal, 'Week starts', choice([['1', 'Monday'], ['0', 'Sunday']], () => String(cal()?.weekStart ?? 1),
+    v => calSet({ weekStart: Number(v) }, 'weekstart', false)));
+  syncs.push(() => {
+    const s = selected().filter(isCal);
+    const c = cal();
+    const whole = !!p0().stationery;
+    calInfo.textContent = s.length === 1 && c
+      ? `${MONTH_NAMES[c.month - 1]} ${c.year} · dates are generated and cannot be edited${whole ? ' · settings apply to the whole calendar' : ''}`
+      : `${s.length} month grids · dates are generated and cannot be edited`;
+  });
 
   // ----- Group (selection belongs to one LayoutGroup) -----
   const secGroup = section('Group');
@@ -625,15 +756,16 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   function render() {
     const s = selected();
     const none = s.length === 0;
-    secCanvas.hidden = secArrange.hidden = !none;
+    secCanvas.hidden = secArrange.hidden = secSt.hidden = !none;
     secPos.hidden = secStyle.hidden = secLayout.hidden = none;
     secGroup.hidden = !group();
     secPhoto.hidden = none || !s.every(isPhoto);
     secText.hidden = none || !s.every(isText);
+    secCal.hidden = none || !s.every(isCal);
     if (none) header.textContent = 'Nothing selected';
     else if (s.length === 1) {
       const it = s[0];
-      const kind = it.kind === 'photo' ? 'Photo' : 'Text';
+      const kind = it.kind === 'photo' ? 'Photo' : it.kind === 'text' ? 'Text' : 'Calendar';
       header.textContent = `${kind}${it.locked ? ' (locked)' : ''}${it.hidden ? ' (hidden)' : ''}`;
     } else header.textContent = `${s.length} items selected`;
     for (const f of syncs) f();
