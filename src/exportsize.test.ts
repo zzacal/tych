@@ -65,8 +65,7 @@ describe('presets', () => {
     expect(presetSizeSpec(byId('16:9'))).toBeNull();
   });
   it('includes every requested preset', () => {
-    for (const id of ['wallet', '4x6', '5x7', '8x10', '11x14', '12x12', '16x20', '20x30', '24x36', 'a6', 'a5', 'a4', 'a3', 'a2', 'a1', 'a0',
-      'letter', 'legal', 'tabloid', 'pano2', 'pano3', 'pano4', 'social-1:1', 'social-4:5', 'social-9:16', 'social-1.91:1']) expect(byId(id)).toBeTruthy();
+    for (const id of ['1:1', '4:5', '3:2', '4:3', '16:9', '9:16', '4x6', '5x7', '8x10', 'a4', 'letter']) expect(byId(id)).toBeTruthy();
   });
   it('matches the current frame', () => {
     expect(matchPreset(800, 1000, FRAME_PRESETS.filter(p => p.group === 'Print'))?.id).toBe('8x10');

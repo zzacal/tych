@@ -8,15 +8,15 @@ What you can do:
   orientation flip, drag its edges); export = frame, selection, or everything
 - Move / resize / rotate with snapping to edges, centres, **equal gaps** and equal sizes (+ distance labels on Alt-hover).
   Ctrl = keep ratio, Alt = resize from centre, hold Space while dragging = no snapping, Shift while rotating = free
-- Photos (same photo usable many times), text, rectangles, ellipses; Ctrl-drag a photo onto another to swap,
-  Alt-drag to duplicate (Ctrl+D repeats the offset), Alt+click / right-click "Select layer" to reach covered items
+- Photos (same photo usable many times) and text; Ctrl-drag a photo onto another to swap, Alt-drag to duplicate
+  (Ctrl+D repeats the offset), right-click "Select layer" to reach covered items
 - Per item: border, corner radius, drop shadow, opacity; photos: cover/contain, crop pan/zoom (with ghost preview),
   flip, brightness/contrast/saturation, B&W, replace, relink, size frame to photo
-- Arrange (auto rows / grids) creates a live group: gap, margin, radius sliders re-flow it, drag gutters to resize
-  neighbours, order by name/date/shuffle (repeat reverses). Also pile, pack, straighten, spread evenly, same size
-- Layers panel (reorder, hide, lock, lock position, groups), align / distribute, copy/paste, z-order
-- Frame background: colour, transparent, or a photo (cover/tile, blur)
-- Export PNG / JPEG / WebP sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
+- Arrange (auto rows / grid) creates a live group: gap, margin, radius sliders re-flow it, drag gutters to resize
+  neighbours, order by name/date/shuffle (in the Group section). Also straighten, same height/width/size
+- Layers panel (reorder, hide, lock, groups), align / distribute / straighten / make the same, copy/paste, z-order
+- Frame background: colour or transparent
+- Export PNG / JPEG sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
   Rendered from the original files (Rust). Save/open projects, undo/redo everything, crash recovery (autosave)
 - Fast import: placeholders instantly, previews stream in (~0.2 s for eight 12–24 MP photos)
 
@@ -36,7 +36,8 @@ npm run typecheck
 cd src-tauri && cargo test   # imaging, export, project io
 ```
 
-Release: `npm run tauri build` -> installers in `src-tauri/target/release/bundle/`.
+Release: `make` -> installers in `src-tauri/target/release/bundle/` (runs `scripts/dist.sh`, which wraps
+`npm run tauri build` and retries the Windows build blocks described below; progress detail goes to `build.log`).
 
 ### Windows without MSVC (this machine)
 
@@ -63,7 +64,7 @@ In dev builds `window.__tychDev = { store, actions, importPaths, api }` is avail
 ## Layout
 
 ```
-src/            TypeScript UI: model.ts (types), layout.ts (pure layout engine), store.ts (state + undo),
+src/            TypeScript UI: model.ts (types), arrange.ts (pure layout engine), store.ts (state + undo),
                 canvas.ts (Konva editor), main.ts/tray.ts/inspector.ts/toolbar.ts (shell),
                 api.ts (Rust IPC) + mock.ts (browser backend), platform.ts (dialogs, drops)
 src-tauri/src/  imaging.rs (EXIF-aware probe + cached previews), export.rs (full-res render from originals),

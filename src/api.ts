@@ -37,14 +37,12 @@ export type ExportLayer = ExportPhoto | ExportRaster;
 export interface ExportRequest {
   docWidth: number;     // export region size in doc units; the frontend translates layers so the region starts at 0,0
   docHeight: number;
-  background: string;   // "#rrggbb", or "transparent" (PNG/WebP keep alpha; JPEG flattens onto white)
+  background: string;   // "#rrggbb", or "transparent" (PNG keeps alpha; JPEG flattens onto white)
   longEdge: number;     // output pixels of the longer side
   format: ExportFormat;
-  quality: number;      // 1..100, jpeg/webp
+  quality: number;      // 1..100, jpeg
   outPath: string;
   layers: ExportLayer[]; // bottom to top; hidden items omitted
-  /** Photo background drawn over `background` before layers (region coords): cover = scale to cover the region; tile = repeat at tileSize doc units. blur = gaussian sigma*2 in doc units. */
-  backgroundImage?: { path: string; mode: 'cover' | 'tile'; blur: number; tileSize: number } | null;
   /** When true, Rust copies the rendered image to the system clipboard instead of (or in addition to, if outPath is non-empty) writing a file. */
   toClipboard?: boolean;
 }

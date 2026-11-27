@@ -2,7 +2,7 @@
 import Konva from 'konva';
 import { buildItemNode, rasterizeItem, updateItemNode } from '../src/render';
 import type { RenderCtx } from '../src/render';
-import { defaultAdjust, defaultCrop, defaultShadow, defaultShape, defaultStyle, defaultText } from '../src/model';
+import { defaultAdjust, defaultCrop, defaultShadow, defaultStyle, defaultText } from '../src/model';
 import type { Asset, Item } from '../src/model';
 
 const log = (s: string) => { (document.getElementById('log') as HTMLElement).textContent = s; console.log(s); };
@@ -70,14 +70,6 @@ function sampleItems(): Item[] {
   const r45 = photo('a2', col(3) + 60, row(1) + 40, 480, 340, 45);
   r45.style = { ...r45.style, radius: 40, shadow: shadowOn({ blur: 10, offsetX: 0, offsetY: 80, opacity: 0.9 }) };
   L.push(r45);
-  const rect = base('shape', col(0), row(2), W, H, 0);
-  rect.shape = { ...defaultShape('rect'), fill: '#4a90d9' };
-  rect.style = { ...rect.style, radius: 60, borderWidth: 30, borderColor: '#203050', shadow: shadowOn() };
-  L.push(rect);
-  const ell = base('shape', col(1), row(2), W, H, 20);
-  ell.shape = { ...defaultShape('ellipse'), fill: '#f0c040' };
-  ell.style = { ...ell.style, borderWidth: 30, borderColor: '#806000', shadow: shadowOn({ offsetX: 30 }) };
-  L.push(ell);
   const miss = photo('a3', col(2), row(2), W, H, 0);
   miss.style = { ...miss.style, radius: 40 };
   L.push(miss);
@@ -85,10 +77,6 @@ function sampleItems(): Item[] {
   L.push(unl);
   const hid = photo('a1', col(3) + W * 0.55, row(2), W * 0.45, H, 0, { hidden: true });
   L.push(hid);
-  // translucent photo with border + shadow over a stripe
-  const stripe = base('shape', col(0) - 40, row(3) + 150, 1500, 120, 0);
-  stripe.shape = { ...defaultShape('rect'), fill: '#000000' };
-  L.push(stripe);
   const op = photo('a2', col(0), row(3), W, H, -8);
   op.style = { ...op.style, opacity: 0.5, radius: 60, borderWidth: 30, borderColor: '#ff0000', shadow: shadowOn() };
   L.push(op);
@@ -100,8 +88,8 @@ function sampleItems(): Item[] {
 const LABELS = [
   'radius80 border24 shadow rot12', 'original', 'flipX', 'flipY',
   'B&W', 'bright+.3 contrast+.4', 'text bold italic -15° shadow', 'rot45 shadow offY80 (straight down)',
-  'rect r60 border30 shadow', 'ellipse border rot20 shadow offX30', 'missing photo (r40)', 'unloaded | hidden (empty)',
-  'opacity .5 border shadow (over stripe)', 'zoom2 offset.3,.2 flipX sat-.6',
+  '', '', 'missing photo (r40)', 'unloaded | hidden (empty)',
+  'opacity .5 border shadow', 'zoom2 offset.3,.2 flipX sat-.6',
 ];
 
 function renderAll() {
@@ -133,9 +121,8 @@ async function raster() {
   const out = document.getElementById('out')!;
   out.innerHTML = '';
   const t = items.find((i) => i.kind === 'text')!;
-  const s = items.find((i) => i.kind === 'shape' && i.shape?.type === 'ellipse')!;
   const res: string[] = [];
-  for (const it of [t, s, items[0]]) {
+  for (const it of [t, items[0]]) {
     const scale = 0.5;
     const r = await rasterizeItem(it, ctx, scale);
     const img = await loadImage('data:image/png;base64,' + r.pngBase64);

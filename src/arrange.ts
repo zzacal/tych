@@ -1,6 +1,5 @@
 // Pure arrangement engine (no DOM, no store). One-shot "Arrange" actions rewrite item frames.
-// Auto rows = justified rows with the optimal in-order partition; grids = fixed cell templates.
-import { rotatedBounds } from './model';
+// Auto rows = justified rows with the optimal in-order partition; grid-auto = equal cells, cols = ceil(sqrt(n)).
 import type { FitMode, FrameRect, Template } from './model';
 
 export interface ArrangeOpts { template: Template; gap: number; margin: number; fit: FitMode; resizeFrame: boolean }
@@ -180,20 +179,15 @@ function autoRows(as: number[], width: number, height: number, o: ArrangeOpts): 
 
 type Rect = { x: number; y: number; w: number; h: number };
 
-/** Number of cells a template holds (grid-auto depends on n). */
+/** Number of cells grid-auto holds for n items: cols = ceil(sqrt(n)), rows = ceil(n/cols) (always >= n). */
 export function templateCells(template: Exclude<Template, 'auto-rows'>, n: number): number {
-  if (template === 'big-left' || template === 'big-top') return 3;
   const [r, c] = gridDims(template, n);
   return r * c;
 }
 
-function gridDims(template: Exclude<Template, 'auto-rows' | 'big-left' | 'big-top'>, n: number): [number, number] {
-  if (template === 'grid-auto') {
-    const cols = Math.max(1, Math.ceil(Math.sqrt(n)));
-    return [Math.max(1, Math.ceil(n / cols)), cols];
-  }
-  const [r, c] = template.split('x').map(Number);
-  return [r, c];
+function gridDims(_template: Exclude<Template, 'auto-rows'>, n: number): [number, number] {
+  const cols = Math.max(1, Math.ceil(Math.sqrt(n)));
+  return [Math.max(1, Math.ceil(n / cols)), cols];
 }
 
 function gridLayout(as: number[], width: number, height: number, o: ArrangeOpts): ArrangeResult {
@@ -205,35 +199,17 @@ function gridLayout(as: number[], width: number, height: number, o: ArrangeOpts)
   const used = as.slice(0, placed);
   const avgA = used.length ? used.reduce((s, a) => s + a, 0) / used.length : FALLBACK_ASPECT;
   const iw = width - 2 * m;
-  let rects: Rect[] = [];
   let H = height;
   const rect = ([x0, x1]: [number, number], [y0, y1]: [number, number]): Rect => ({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
   // Integer edges (see intEdges): the outer cells are pinned to the margins, gaps are exactly g.
-  if (template === 'big-left') {
-    // left 2/3 full height, two stacked cells on the right
-    const lw = ((iw - g) * 2) / 3, rw = iw - g - lw;
-    if (o.resizeFrame) H = ri(2 * (rw / avgA) + g + 2 * m);
-    const ih = H - 2 * m, rh = (ih - g) / 2;
-    const [cl, cr] = intEdges([m + lw, width - m], m, width - m, g);
-    const [rt, rb] = intEdges([m + rh, H - m], m, H - m, g);
-    rects = [rect(cl, [m, H - m]), rect(cr, rt), rect(cr, rb)];
-  } else if (template === 'big-top') {
-    // top 2/3 full width, two side-by-side cells below
-    const bw = (iw - g) / 2;
-    if (o.resizeFrame) H = ri(3 * (bw / avgA) + g + 2 * m);
-    const ih = H - 2 * m, th = ((ih - g) * 2) / 3;
-    const [rt, rb] = intEdges([m + th, H - m], m, H - m, g);
-    const [cl, cr] = intEdges([m + bw, width - m], m, width - m, g);
-    rects = [rect([m, width - m], rt), rect(cl, rb), rect(cr, rb)];
-  } else {
-    const [r, c] = gridDims(template, n);
-    const cw = (iw - g * (c - 1)) / c;
-    if (o.resizeFrame) H = ri(r * (cw / avgA) + g * (r - 1) + 2 * m);
-    const chh = (H - 2 * m - g * (r - 1)) / r;
-    const cols = intEdges(Array.from({ length: c }, (_, j) => m + (j + 1) * cw + j * g), m, width - m, g);
-    const rowsE = intEdges(Array.from({ length: r }, (_, i) => m + (i + 1) * chh + i * g), m, H - m, g);
-    for (let i = 0; i < r; i++) for (let j = 0; j < c; j++) rects.push(rect(cols[j], rowsE[i]));
-  }
+  const [r, c] = gridDims(template, n);
+  const cw = (iw - g * (c - 1)) / c;
+  if (o.resizeFrame) H = ri(r * (cw / avgA) + g * (r - 1) + 2 * m);
+  const chh = (H - 2 * m - g * (r - 1)) / r;
+  const cols = intEdges(Array.from({ length: c }, (_, j) => m + (j + 1) * cw + j * g), m, width - m, g);
+  const rowsE = intEdges(Array.from({ length: r }, (_, i) => m + (i + 1) * chh + i * g), m, H - m, g);
+  const rects: Rect[] = [];
+  for (let i = 0; i < r; i++) for (let j = 0; j < c; j++) rects.push(rect(cols[j], rowsE[i]));
   const frames = rects.slice(0, placed).map((rc) => ({ ...rc, rotation: 0 }));
   return { frames, height: H, placed };
 }
@@ -276,12 +252,11 @@ export function defaultPhotoFrame(aspect: number, center: { x: number; y: number
 }
 
 // ---------------------------------------------------------------------------------------------------------- v4 helpers
-// Pure geometry for the one-shot layouts (pile / spread / pack) and group gutter moves. Frames keep w/h/rotation
-// unless stated; overlap tests use rotatedBounds.
+// Pure geometry for group gutter moves. Frames keep w/h/rotation unless stated; overlap tests use rotatedBounds.
 
 type Box = { x: number; y: number; w: number; h: number };
 
-/** Small seeded PRNG (mulberry32), returns floats in [0, 1). */
+/** Small seeded PRNG (mulberry32), returns floats in [0, 1). Used by arrange's shuffle order (test-injectable). */
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -291,135 +266,6 @@ export function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function unionBox(bs: Box[]): Box {
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const b of bs) { x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
-  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-}
-
-/** Strict overlap of two axis-aligned boxes (touching is not overlapping), with tolerance eps. */
-export function boxesOverlap(a: Box, b: Box, eps = 1e-6): boolean {
-  return a.x + a.w - b.x > eps && b.x + b.w - a.x > eps && a.y + a.h - b.y > eps && b.y + b.h - a.y > eps;
-}
-
-/** Max rotation (degrees, ±) used by pile. */
-export const PILE_ROTATION = 8;
-/** Fraction of the average item size neighbours overlap by in a pile. */
-export const PILE_OVERLAP = 0.3;
-
-/**
- * Pile / scatter: items (in order) on a loose grid around the union centre of their current bounds, spaced at
- * (1 - PILE_OVERLAP) × average size (so neighbours overlap ~30%), with ±10% jitter and a random rotation
- * ±PILE_ROTATION. Sizes are kept. Deterministic for a given `rand`. Integer x/y/w/h, rotation to 0.1°.
- */
-export function pileFrames(frames: FrameRect[], rand: () => number): FrameRect[] {
-  const n = frames.length;
-  if (!n) return [];
-  const u = unionBox(frames.map(rotatedBounds));
-  const cx = u.x + u.w / 2, cy = u.y + u.h / 2;
-  const aw = frames.reduce((s, f) => s + f.w, 0) / n, ah = frames.reduce((s, f) => s + f.h, 0) / n;
-  const cols = Math.max(1, Math.ceil(Math.sqrt(n))), rows = Math.ceil(n / cols);
-  const sx = aw * (1 - PILE_OVERLAP), sy = ah * (1 - PILE_OVERLAP);
-  return frames.map((f, i) => {
-    const col = i % cols, row = Math.floor(i / cols);
-    const x = cx + (col - (cols - 1) / 2) * sx + (rand() - 0.5) * 0.2 * sx;
-    const y = cy + (row - (rows - 1) / 2) * sy + (rand() - 0.5) * 0.2 * sy;
-    const rotation = (rand() * 2 - 1) * PILE_ROTATION;
-    return intFrame({ x: x - f.w / 2, y: y - f.h / 2, w: f.w, h: f.h, rotation });
-  });
-}
-
-/**
- * Spread evenly: iterative pairwise separation of overlapping rotated bounds along the axis of least penetration
- * (each item of a pair moves half), until nothing overlaps or `maxIter` sweeps. Keeps size and rotation.
- * `gap` = minimum clearance between bounds (default 0 = touching allowed). Positions are rounded to integers.
- */
-export function spreadFrames(frames: FrameRect[], opts: { gap?: number; maxIter?: number } = {}): FrameRect[] {
-  // Integer positions: separate, round x/y; if rounding re-created an overlap (it shifts a pair by < 1 relative to
-  // each other), separate the rounded frames again with 1 extra unit of clearance (survives rounding) and round.
-  const gap = opts.gap ?? 0;
-  const round = (fs: FrameRect[]) => fs.map((f) => ({ ...f, x: ri(f.x), y: ri(f.y) }));
-  const ok = (fs: FrameRect[]) => {
-    const bs = fs.map(rotatedBounds), grow = gap / 2;
-    const g = (b: Box) => ({ x: b.x - grow, y: b.y - grow, w: b.w + 2 * grow, h: b.h + 2 * grow });
-    for (let i = 0; i < bs.length; i++) for (let j = i + 1; j < bs.length; j++) if (boxesOverlap(g(bs[i]), g(bs[j]))) return false;
-    return true;
-  };
-  const once = round(spreadOnce(frames, opts));
-  return ok(once) ? once : round(spreadOnce(once, { ...opts, gap: gap + 1 }));
-}
-
-function spreadOnce(frames: FrameRect[], opts: { gap?: number; maxIter?: number }): FrameRect[] {
-  const gap = opts.gap ?? 0, maxIter = opts.maxIter ?? 1000;
-  const bs = frames.map(rotatedBounds);
-  const c0 = bs.map((b) => ({ x: b.x + b.w / 2, y: b.y + b.h / 2 }));
-  const c = c0.map((p) => ({ ...p }));
-  const EPS = 1e-6, PUSH = 1e-3;
-  for (let iter = 0; iter < maxIter; iter++) {
-    let any = false;
-    for (let i = 0; i < c.length; i++) {
-      for (let j = i + 1; j < c.length; j++) {
-        const dx = c[j].x - c[i].x, dy = c[j].y - c[i].y;
-        const ox = (bs[i].w + bs[j].w) / 2 + gap - Math.abs(dx);
-        const oy = (bs[i].h + bs[j].h) / 2 + gap - Math.abs(dy);
-        if (ox <= EPS || oy <= EPS) continue;
-        any = true;
-        if (ox <= oy) {
-          const s = dx < 0 ? -1 : 1, d = ox / 2 + PUSH;
-          c[i].x -= s * d; c[j].x += s * d;
-        } else {
-          const s = dy < 0 ? -1 : 1, d = oy / 2 + PUSH;
-          c[i].y -= s * d; c[j].y += s * d;
-        }
-      }
-    }
-    if (!any) break;
-  }
-  return frames.map((f, i) => ({ ...f, x: f.x + c[i].x - c0[i].x, y: f.y + c[i].y - c0[i].y }));
-}
-
-/**
- * Shelf pack (in the given order) of the items' rotated bounds with `gap` between them; the shelf width is chosen so
- * the result has roughly the current union's aspect (clamped 0.5..3); the result is centred on the original union
- * centre (to within a unit). Keeps size and rotation; integer positions. Packed bounds never overlap.
- */
-export function packFrames(frames: FrameRect[], rawGap: number): FrameRect[] {
-  if (!frames.length) return [];
-  const gap = ri(rawGap);
-  const bs = frames.map(rotatedBounds);
-  // Integer slots: an item whose bounds sit on whole units (unrotated, or rotated by 90° with an even size
-  // difference) gets a slot of exactly its bounds; any other gets ceil + 1 so that rounding its frame position (≤ 0.5)
-  // keeps the bounds inside the slot. Slot positions and the block origin are integers.
-  const EPS = 1e-6;
-  const slots = frames.map((f, i) => {
-    const b = bs[i], off = { x: (f.w - b.w) / 2, y: (f.h - b.h) / 2 };
-    const exact = (v: number) => Math.abs(v - ri(v)) < EPS;
-    const sw = exact(b.w) && exact(off.x) ? ri(b.w) : Math.ceil(b.w - EPS) + 1;
-    const sh = exact(b.h) && exact(off.y) ? ri(b.h) : Math.ceil(b.h - EPS) + 1;
-    return { w: sw, h: sh };
-  });
-  const u = unionBox(bs);
-  const cx = u.x + u.w / 2, cy = u.y + u.h / 2;
-  const area = slots.reduce((s, b) => s + (b.w + gap) * (b.h + gap), 0);
-  const aspect = u.h > 0 && u.w > 0 ? Math.min(3, Math.max(0.5, u.w / u.h)) : 4 / 3;
-  const W = Math.max(...slots.map((b) => b.w), Math.sqrt(area * aspect));
-  const pos: { x: number; y: number }[] = [];
-  let x = 0, y = 0, rowH = 0, pw = 0;
-  for (const b of slots) {
-    if (x > 0 && x + b.w > W + 1e-9) { y += rowH + gap; x = 0; rowH = 0; }
-    pos.push({ x, y });
-    pw = Math.max(pw, x + b.w);
-    x += b.w + gap;
-    rowH = Math.max(rowH, b.h);
-  }
-  const ph = y + rowH;
-  const ox = ri(cx - pw / 2), oy = ri(cy - ph / 2);
-  return frames.map((f, i) => {
-    const bx = ox + pos[i].x + slots[i].w / 2, by = oy + pos[i].y + slots[i].h / 2;
-    return { ...f, x: ri(bx - f.w / 2), y: ri(by - f.h / 2) };
-  });
 }
 
 /** Minimum member size kept by gutter moves. */

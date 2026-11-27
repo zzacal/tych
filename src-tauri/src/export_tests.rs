@@ -28,7 +28,6 @@ fn req(doc_w: f64, doc_h: f64, long_edge: u32, layers: Vec<ExportLayer>) -> Expo
         quality: 90,
         out_path: String::new(),
         layers,
-        background_image: None,
         to_clipboard: false,
     }
 }
@@ -641,28 +640,6 @@ fn layers_composite_bottom_to_top() {
 }
 
 #[test]
-fn webp_output_decodes() {
-    let dir = temp_dir("webp");
-    let a = solid(&dir, "red.png", 30, 20, RED);
-    let mut r = req(
-        300.0,
-        200.0,
-        150,
-        vec![cell(0.0, 0.0, 150.0, 200.0, &a, 0.5)],
-    );
-    r.format = ExportFormat::Webp;
-    r.out_path = dir.join("out.webp").to_string_lossy().into_owned();
-    let res = export(&r, |_, _| {}).unwrap();
-    assert_eq!((res.width, res.height), (150, 100));
-    let back = image::open(&r.out_path).unwrap().to_rgba8();
-    assert_eq!(back.dimensions(), (150, 100));
-    // Lossless: exact colours.
-    assert_eq!(back.get_pixel(30, 50).0, [255, 0, 0, 255]);
-    assert_eq!(back.get_pixel(120, 50).0, [0, 255, 0, 255]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn background_parsing() {
     for t in ["transparent", "TRANSPARENT", "", "  ", "none", "None"] {
         assert_eq!(parse_background(t).unwrap(), None, "{t:?}");
@@ -750,14 +727,14 @@ fn transparent_export_formats() {
         export(&r, |_, _| {}).unwrap();
         image::open(&r.out_path).unwrap()
     };
-    // PNG and WebP keep alpha.
-    for (fmt, ext) in [(ExportFormat::Png, "png"), (ExportFormat::Webp, "webp")] {
-        let img = out(fmt, ext);
-        assert!(img.color().has_alpha(), "{ext} must have alpha");
+    // PNG keeps alpha.
+    {
+        let img = out(ExportFormat::Png, "png");
+        assert!(img.color().has_alpha(), "png must have alpha");
         let img = img.to_rgba8();
-        assert_eq!(img.get_pixel(35, 15).0[3], 0, "{ext}");
-        assert_eq!(img.get_pixel(2, 5).0, [255, 0, 0, 255], "{ext}");
-        assert!((img.get_pixel(25, 5).0[3] as i32 - 128).abs() <= 1, "{ext}");
+        assert_eq!(img.get_pixel(35, 15).0[3], 0, "png");
+        assert_eq!(img.get_pixel(2, 5).0, [255, 0, 0, 255], "png");
+        assert!((img.get_pixel(25, 5).0[3] as i32 - 128).abs() <= 1, "png");
     }
     // JPEG flattens onto white.
     let img = out(ExportFormat::Jpeg, "jpg");
@@ -813,7 +790,7 @@ fn jpeg_quality_honoured() {
 fn request_deserializes_api_shape() {
     // Shape of ExportRequest in src/api.ts (photo + raster layers).
     let json = r##"{"docWidth":3000,"docHeight":2000,"background":"#ffffff","longEdge":1080,
-        "format":"webp","quality":92,"outPath":"C:/x.webp",
+        "format":"png","quality":92,"outPath":"C:/x.png",
         "layers":[
           {"kind":"photo","frame":{"x":10,"y":20,"w":300,"h":200,"rotation":-15.5},"path":"a.jpg",
            "crop":{"zoom":1.5,"offsetX":0.5,"offsetY":0.25},
@@ -823,7 +800,7 @@ fn request_deserializes_api_shape() {
           {"kind":"raster","x":5,"y":6,"w":7,"h":8,"pngBase64":"iVBORw0KGgo="}
         ]}"##;
     let r: ExportRequest = serde_json::from_str(json).unwrap();
-    assert_eq!(r.format, ExportFormat::Webp);
+    assert_eq!(r.format, ExportFormat::Png);
     assert_eq!(r.long_edge, 1080);
     assert_eq!(r.layers.len(), 2);
     match &r.layers[0] {
@@ -903,7 +880,7 @@ fn large_export_timing() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// v4: contain fit, background image, clipboard
+// v4: contain fit, clipboard
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
@@ -1023,162 +1000,6 @@ fn cover_fit_unchanged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn bg_spec(
-    path: &Path,
-    mode: BackgroundMode,
-    blur: f64,
-    tile_size: f64,
-) -> Option<BackgroundImageSpec> {
-    Some(BackgroundImageSpec {
-        path: path.to_string_lossy().into_owned(),
-        mode,
-        blur,
-        tile_size,
-    })
-}
-
-#[test]
-fn background_image_cover_under_layers() {
-    let dir = temp_dir("bgcover");
-    let p = halves(&dir); // 200x100 red | blue
-    let black = solid(&dir, "black.png", 10, 10, BLACK);
-    // Square doc: cover scales the 2:1 photo to 200x100 px tall... centred: x 50..150 of it visible.
-    let mut r = req(
-        100.0,
-        100.0,
-        200,
-        vec![cell(40.0, 40.0, 20.0, 20.0, &black, 0.5)],
-    );
-    r.background = "transparent".into();
-    r.background_image = bg_spec(&p, BackgroundMode::Cover, 0.0, 600.0);
-    let img = render(&r, |_, _| {}).unwrap();
-    assert_eq!(img.dimensions(), (200, 200));
-    assert!(
-        img.pixels().all(|px| px[3] == 255),
-        "background image covers everything"
-    );
-    assert!(near(img.get_pixel(2, 2), RED));
-    assert!(near(img.get_pixel(60, 190), RED));
-    assert!(near(img.get_pixel(140, 10), BLUE));
-    assert!(near(img.get_pixel(197, 197), BLUE));
-    assert!(near(img.get_pixel(100, 100), BLACK), "layers drawn on top");
-    // Empty path = no background image.
-    r.background_image.as_mut().unwrap().path = String::new();
-    let img = render(&r, |_, _| {}).unwrap();
-    assert_eq!(img.get_pixel(2, 2)[3], 0);
-    // Missing file is an error, like a missing photo.
-    r.background_image = bg_spec(
-        Path::new("Z:/does/not/exist.png"),
-        BackgroundMode::Cover,
-        0.0,
-        1.0,
-    );
-    assert!(render(&r, |_, _| {}).is_err());
-    // Same path used by a photo layer and the background: decoded once via the shared cache, both drawn.
-    let mut r = req(
-        100.0,
-        100.0,
-        100,
-        vec![cell(0.0, 0.0, 50.0, 100.0, &p, 1.0)],
-    );
-    r.background_image = bg_spec(&p, BackgroundMode::Cover, 0.0, 600.0);
-    let img = render(&r, |_, _| {}).unwrap();
-    assert!(
-        near(img.get_pixel(25, 50), BLUE),
-        "photo layer, offset 1 = right half"
-    );
-    assert!(near(img.get_pixel(75, 50), BLUE));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn background_image_tiles() {
-    let dir = temp_dir("bgtile");
-    // 20x10 tile: red left half, blue right half; a white bottom row marks the tile's bottom.
-    let p = dir.join("tile.png");
-    let mut src = RgbImage::new(20, 10);
-    for (x, y, px) in src.enumerate_pixels_mut() {
-        *px = Rgb(if y == 9 {
-            WHITE
-        } else if x < 10 {
-            RED
-        } else {
-            BLUE
-        });
-    }
-    src.save(&p).unwrap();
-    // tileSize 20 doc units at k = 2 -> 40x20 px tiles from the top-left.
-    let mut r = req(100.0, 50.0, 200, vec![]);
-    r.background_image = bg_spec(&p, BackgroundMode::Tile, 0.0, 20.0);
-    let img = render(&r, |_, _| {}).unwrap();
-    assert_eq!(img.dimensions(), (200, 100));
-    for ty in [0u32, 20, 40, 60, 80] {
-        for tx in [0u32, 40, 80, 120, 160] {
-            assert!(near(img.get_pixel(tx + 5, ty + 5), RED), "tile {tx},{ty}");
-            assert!(near(img.get_pixel(tx + 35, ty + 5), BLUE), "tile {tx},{ty}");
-            assert!(
-                near(img.get_pixel(tx + 5, ty + 19), WHITE),
-                "tile bottom {tx},{ty}"
-            );
-        }
-    }
-    // A tile bigger than the output: only its top-left part is visible.
-    r.background_image = bg_spec(&p, BackgroundMode::Tile, 0.0, 1000.0);
-    let img = render(&r, |_, _| {}).unwrap();
-    assert!(img.pixels().all(|px| near(px, RED)));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn background_image_blur() {
-    let dir = temp_dir("bgblur");
-    let p = halves(&dir);
-    let mut r = req(100.0, 100.0, 200, vec![]);
-    r.background = "transparent".into();
-    // Unblurred: hard edge at x = 100.
-    r.background_image = bg_spec(&p, BackgroundMode::Cover, 0.0, 1.0);
-    let sharp = render(&r, |_, _| {}).unwrap();
-    assert!(near(sharp.get_pixel(98, 100), RED) && near(sharp.get_pixel(101, 100), BLUE));
-    // blur 10 doc -> sigma 5 doc = 10 px at k=2 (downscaled path). Blurred across the edge, no faded borders.
-    for blur in [10.0, 1.0] {
-        r.background_image = bg_spec(&p, BackgroundMode::Cover, blur, 1.0);
-        let img = render(&r, |_, _| {}).unwrap();
-        assert_eq!(img.dimensions(), (200, 200));
-        assert!(
-            img.pixels().all(|px| px[3] >= 254),
-            "blur {blur}: edges stay opaque"
-        );
-        let edge = img.get_pixel(100, 100);
-        assert!(
-            (30..=225).contains(&edge[0]) && (30..=225).contains(&edge[2]),
-            "blur {blur}: {edge:?}"
-        );
-        assert!(
-            near_tol(img.get_pixel(1, 1), RED, 12),
-            "blur {blur}: corner not darkened"
-        );
-        assert!(near_tol(img.get_pixel(198, 198), BLUE, 12), "blur {blur}");
-        assert!(near_tol(img.get_pixel(20, 100), RED, 12), "blur {blur}");
-    }
-    // Sigma 10 px: a pixel 10 px left of the edge (1σ) is ~84% red.
-    r.background_image = bg_spec(&p, BackgroundMode::Cover, 10.0, 1.0);
-    let img = render(&r, |_, _| {}).unwrap();
-    let px = img.get_pixel(90, 100);
-    assert!((px[0] as i32 - 214).abs() < 25, "{px:?}");
-    // A huge blur stays fast (downscaled) and still renders the full size.
-    let t = std::time::Instant::now();
-    let mut big = req(1000.0, 1000.0, 3000, vec![]);
-    big.background_image = bg_spec(&p, BackgroundMode::Cover, 200.0, 1.0);
-    let img = render(&big, |_, _| {}).unwrap();
-    assert_eq!(img.dimensions(), (3000, 3000));
-    assert!(
-        t.elapsed() < std::time::Duration::from_secs(20),
-        "{:?}",
-        t.elapsed()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn clipboard_export_paths() {
     let dir = temp_dir("clip");
@@ -1234,21 +1055,13 @@ fn clipboard_export_paths() {
 
 #[test]
 fn request_deserializes_v4_fields() {
+    // An old `backgroundImage` field (cut in v5) must be tolerated, not rejected (no deny_unknown_fields).
     let json = r##"{"docWidth":100,"docHeight":50,"background":"transparent","longEdge":200,"format":"png",
         "quality":90,"outPath":"","toClipboard":true,
         "backgroundImage":{"path":"C:/bg.jpg","mode":"tile","blur":12.5,"tileSize":300},
         "layers":[{"kind":"photo","frame":{"x":0,"y":0,"w":10,"h":10},"path":"a.jpg","fit":"contain"}]}"##;
     let r: ExportRequest = serde_json::from_str(json).unwrap();
     assert!(r.to_clipboard);
-    assert_eq!(
-        r.background_image,
-        Some(BackgroundImageSpec {
-            path: "C:/bg.jpg".into(),
-            mode: BackgroundMode::Tile,
-            blur: 12.5,
-            tile_size: 300.0
-        })
-    );
     match &r.layers[0] {
         ExportLayer::Photo(p) => assert_eq!(p.fit, PhotoFit::Contain),
         _ => panic!("expected photo"),
@@ -1258,5 +1071,5 @@ fn request_deserializes_v4_fields() {
         r##"{"docWidth":1,"docHeight":1,"background":"#000","longEdge":1,"format":"png","quality":1,"outPath":"x.png","layers":[],"backgroundImage":null}"##,
     )
     .unwrap();
-    assert!(!r.to_clipboard && r.background_image.is_none());
+    assert!(!r.to_clipboard);
 }

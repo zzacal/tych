@@ -1,12 +1,12 @@
 // Right-hand inspector. Context-dependent sections:
 //   nothing selected → Canvas (optional frame, background, padding), Arrange, Export
-//   selection        → Position, Style, (Photo | Text | Shape when every selected item is that kind), Layout
+//   selection        → Position, Style, (Photo | Text when every selected item is that kind), Group, Align
 // Controls are built once; render() only updates values and never touches the control that has focus,
 // so typing / dragging is not interrupted by store updates. Live edits are coalesced into one undo step.
 import { actions, getItem, getProject, getUI, subscribe, type ArrangeOrder, type GroupPatch } from './store';
 import {
   contentBounds, defaultCrop, exportRegion, rotatedBounds,
-  type AlignOp, type BackgroundImage, type ExportFormat, type FitMode, type Item, type ItemPatch, type LayoutGroup, type PhotoFit, type Template, type ZOp,
+  type AlignOp, type ExportFormat, type FitMode, type Item, type ItemPatch, type LayoutGroup, type PhotoFit, type Template, type ZOp,
 } from './model';
 import { TEMPLATES } from './toolbar';
 import { getSizeSpec, outputSize, setSizeSpec } from './exporter';
@@ -272,40 +272,6 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     padRow.title = f ? 'Padding applies only without a frame' : 'Space around the content in the export';
   });
 
-  // ----- Frame background photo (drawn inside the frame only) -----
-  const bgBox = h('div', { className: 'indent' });
-  const bgImg = () => p0().canvas.backgroundImage;
-  const setBgImg = (patch: Partial<BackgroundImage> | null, coalesce: boolean | string = false) => {
-    const cur = bgImg();
-    if (patch === null) { if (cur) actions.setCanvas({ backgroundImage: null }); return; }
-    const next: BackgroundImage = { assetId: '', mode: 'cover', blur: 0, tileSize: 600, ...(cur ?? {}), ...patch };
-    if (!next.assetId) return;
-    actions.setCanvas({ backgroundImage: next }, coalesce);
-  };
-  const bgPhoto = h('select', {});
-  bgPhoto.addEventListener('change', () => { if (bgPhoto.value) setBgImg({ assetId: bgPhoto.value }); else setBgImg(null); });
-  const bgPhotoRow = row(secCanvas, 'Photo bg', bgPhoto);
-  bgPhotoRow.title = 'Use a photo from the tray as the frame background';
-  secCanvas.appendChild(bgBox);
-  row(bgBox, 'Mode', choice([['cover', 'Cover'], ['tile', 'Tile']], () => bgImg()?.mode ?? 'cover', v => setBgImg({ mode: v as 'cover' | 'tile' })));
-  const [blR, blN] = slider({ min: 0, max: 200 }, () => bgImg()?.blur ?? 0, v => setBgImg({ blur: v }, 'inspector:bg-blur'));
-  row(bgBox, 'Blur px', blR, blN);
-  const tileRow = row(bgBox, 'Tile px', num({ min: 20, max: 20000, digits: 0 }, () => bgImg()?.tileSize ?? 600, v => setBgImg({ tileSize: Math.round(v) }, 'inspector:bg-tile')));
-  buttons(bgBox, button('Remove photo background', () => setBgImg(null)));
-  syncs.push(() => {
-    const p = p0(), bg = p.canvas.backgroundImage;
-    const want = ['', ...p.assets.map(a => a.id)].join('|');
-    if (bgPhoto.dataset.opts !== want + p.assets.map(a => a.name).join('|')) {
-      bgPhoto.dataset.opts = want + p.assets.map(a => a.name).join('|');
-      bgPhoto.replaceChildren(h('option', { value: '', textContent: 'None' }), ...p.assets.map(a => h('option', { value: a.id, textContent: a.name })));
-    }
-    setVal(bgPhoto, bg?.assetId ?? '');
-    bgPhoto.disabled = !p.assets.length;
-    bgPhotoRow.hidden = !p.canvas.frame;
-    bgBox.hidden = !p.canvas.frame || !bg;
-    tileRow.hidden = bg?.mode !== 'tile';
-  });
-
   // ----- Arrange -----
   const secArrange = section('Arrange');
   row(secArrange, 'Template', choice(TEMPLATES, () => p0().arrange.template, v => actions.setArrange({ template: v as Template })));
@@ -362,7 +328,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     sizeOut.textContent = scope ? `${full}\n${line(outputSize(p, scope), 'Selection')}` : full;
     sizeOut.classList.toggle('missing', 'error' in spec || /Too large|at least/.test(sizeOut.textContent));
   });
-  row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG'], ['webp', 'WebP (lossless)']], () => p0().export.format, v => actions.setExport({ format: v as ExportFormat })));
+  row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG']], () => p0().export.format, v => actions.setExport({ format: v as ExportFormat })));
   const qRow = row(secExport, 'Quality', num({ min: 1, max: 100, digits: 0 }, () => p0().export.quality, v => actions.setExport({ quality: Math.round(v) })));
   const btnExport = button('Export…', () => handlers.exportImage(), 'Export the frame (or everything when there is no frame) — Ctrl+E');
   const btnExportSel = button('Export selection', () => handlers.exportSelection(), 'Export only the selected items, cropped to their bounds (frame ignored) — Ctrl+Shift+E');
@@ -414,12 +380,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   row(secPos, 'Rotation °', posR);
   const allSel = (f: (i: Readonly<Item>) => boolean) => selected().length > 0 && selected().every(f);
   secPos.appendChild(h('div', { className: 'checks' },
-    check('Locked', () => allSel(i => i.locked), v => patchAll('locked', false, () => ({ locked: v }))),
-    check('Lock position', () => allSel(i => !!i.lockPosition), v => patchAll('lockPosition', false, () => ({ lockPosition: v })))));
+    check('Locked', () => allSel(i => i.locked), v => patchAll('locked', false, () => ({ locked: v })))));
   syncs.push(() => {
-    const pinned = selected().some(i => i.lockPosition);
-    posW.disabled = posH.disabled = posR.disabled = multi() || pinned;
-    posX.disabled = posY.disabled = selected().every(i => i.lockPosition);
+    posW.disabled = posH.disabled = posR.disabled = multi();
   });
 
   // ----- Style -----
@@ -433,7 +396,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     num({ min: 0, max: 2000, digits: 0 }, () => st()?.borderWidth ?? null, v => patchAll('bw', true, () => ({ style: { borderWidth: v } }), notText)),
     color(() => st()?.borderColor ?? null, v => patchAll('bc', true, () => ({ style: { borderColor: v } }), notText)));
   const radRow = row(secStyle, 'Radius px',
-    num({ min: 0, max: 5000, digits: 0 }, () => st()?.radius ?? null, v => patchAll('radius', true, () => ({ style: { radius: v } }), it => it.kind === 'photo' || (it.kind === 'shape' && it.shape?.type !== 'ellipse'))));
+    num({ min: 0, max: 5000, digits: 0 }, () => st()?.radius ?? null, v => patchAll('radius', true, () => ({ style: { radius: v } }), it => it.kind === 'photo')));
   secStyle.appendChild(check('Shadow', () => !!st()?.shadow.enabled, v => patchAll('shadow-on', false, () => ({ style: { shadow: { enabled: v } } }))));
   const shBox = h('div', { className: 'indent' });
   secStyle.appendChild(shBox);
@@ -448,7 +411,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   syncs.push(() => {
     const s = selected();
     bwRow.hidden = s.every(i => i.kind === 'text');
-    radRow.hidden = s.every(i => i.kind === 'text' || (i.kind === 'shape' && i.shape?.type === 'ellipse'));
+    radRow.hidden = s.every(i => i.kind === 'text');
     shBox.hidden = !sh()?.enabled;
   });
 
@@ -459,7 +422,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   secPhoto.appendChild(photoName);
   row(secPhoto, 'Fit', choice([['cover', 'Cover (fill frame)'], ['contain', 'Contain (whole photo)']], () => first()?.fit ?? 'cover',
     v => patchAll('fit', false, () => ({ fit: v as PhotoFit }), isPhoto)));
-  const freeToReshape = (it: Readonly<Item>) => isPhoto(it) && !it.lockPosition;
+  const freeToReshape = (it: Readonly<Item>) => isPhoto(it);
   const aspectSel = choice(CROP_ASPECTS.map(([v, , t]) => [v, t] as [string, string]), () => {
     const it = first();
     if (!it) return 'free';
@@ -555,13 +518,6 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   row(secText, 'Line height', num({ min: 0.5, max: 5, step: 0.05, digits: 2 }, () => tx()?.lineHeight ?? null, v => patchAll('lh', true, () => ({ text: { lineHeight: v } }), isText)));
   syncs.push(() => { contentRow.hidden = selected().length !== 1; });
 
-  // ----- Shape -----
-  const secShape = section('Shape');
-  const isShape = (it: Readonly<Item>) => it.kind === 'shape';
-  row(secShape, 'Type', choice([['rect', 'Rectangle'], ['ellipse', 'Ellipse']], () => first()?.shape?.type ?? 'rect',
-    v => patchAll('stype', false, () => ({ shape: { type: v as 'rect' | 'ellipse' } }), isShape)));
-  row(secShape, 'Fill', color(() => first()?.shape?.fill ?? null, v => patchAll('fill', true, () => ({ shape: { fill: v } }), isShape)));
-
   // ----- Group (selection belongs to one LayoutGroup) -----
   const secGroup = section('Group');
   const group = (): Readonly<LayoutGroup> | null => {
@@ -592,8 +548,8 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const id = actions.arrange(g.itemIds.slice(), { order });   // no template → the store keeps the group's own settings
     if (typeof id === 'string') actions.select((getProject().groups ?? []).find(x => x.id === id)?.itemIds.slice() ?? getUI().selection.slice());
   };
-  const gByName = button('By name', () => reorderGroup('name'), 'Re-run the layout ordered by file name (again = reverse)');
-  const gByDate = button('By date', () => reorderGroup('date'), 'Re-run the layout ordered by date taken (again = reverse)');
+  const gByName = button('By name', () => reorderGroup('name'), 'Re-run the layout ordered by file name');
+  const gByDate = button('By date', () => reorderGroup('date'), 'Re-run the layout ordered by date taken');
   const gShuffle = button('Shuffle', () => reorderGroup('shuffle'), 'Re-run the layout in a random order (undoable)');
   buttons(secGroup, gByName, gByDate, gShuffle);
   const gSelectAll = button('Select group', () => { const g = group(); if (g) actions.select(g.itemIds.slice()); });
@@ -606,25 +562,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     gSelectAll.disabled = getUI().selection.length === g.itemIds.length;
   });
 
-  // ----- Tidy (several items) -----
-  const secTidy = section('Tidy');
-  const tidyIds = () => getUI().selection.slice();
-  let normFrom: 'first' | 'average' = 'first';
-  const fromSel = choice([['first', 'First selected'], ['average', 'Average']], () => normFrom, v => { normFrom = v as 'first' | 'average'; });
-  row(secTidy, 'Match from', fromSel);
-  const norm = (dim: 'height' | 'width' | 'area') => actions.normalize(tidyIds(), dim, normFrom);
-  secTidy.appendChild(h('div', { className: 'sub', textContent: 'Make the same' }));
-  secTidy.appendChild(h('div', { className: 'grid3' },
-    button('Height', () => norm('height'), 'Same height: give every selected item the same height (keeps centre and shape)'),
-    button('Width', () => norm('width'), 'Same width: give every selected item the same width (keeps centre and shape)'),
-    button('Size', () => norm('area'), 'Same size: give every selected item the same area (keeps centre and shape)')));
-  const tPile = button('Pile', () => actions.pile(tidyIds()), 'Scatter into an overlapping pile with small random rotations');
-  const tStraight = button('Straighten', () => actions.straighten(tidyIds()), 'Set rotation to 0');
-  const tSpread = button('Spread evenly', () => actions.spreadEvenly(tidyIds()), 'Remove overlaps, moving items as little as possible');
-  const tPack = button('Pack', () => actions.pack(tidyIds()), 'Pack tightly around the current centre, using the arrange gap');
-  secTidy.appendChild(h('div', { className: 'grid2 tidy' }, tPile, tStraight, tSpread, tPack));
-
-  // ----- Layout: align / distribute / order -----
+  // ----- Align (& Make the same, Order, z-order; Make the same shown with 2+ items) -----
   const secLayout = section('Align');
   const ids = () => getUI().selection.slice();
   const alignHint = h('div', { className: 'hint' });
@@ -637,6 +575,19 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const distH = button('Distribute H', () => actions.distribute(ids(), 'h'), 'Equal horizontal gaps (3 or more items)');
   const distV = button('Distribute V', () => actions.distribute(ids(), 'v'), 'Equal vertical gaps (3 or more items)');
   buttons(secLayout, distH, distV);
+  // Make the same (moved from the old Tidy section): shown only with 2+ items selected.
+  const sameBox = h('div', {});
+  secLayout.appendChild(sameBox);
+  let normFrom: 'first' | 'average' = 'first';
+  const fromSel = choice([['first', 'First selected'], ['average', 'Average']], () => normFrom, v => { normFrom = v as 'first' | 'average'; });
+  row(sameBox, 'Match from', fromSel);
+  const norm = (dim: 'height' | 'width' | 'area') => actions.normalize(ids(), dim, normFrom);
+  sameBox.appendChild(h('div', { className: 'sub', textContent: 'Make the same' }));
+  sameBox.appendChild(h('div', { className: 'grid3' },
+    button('Height', () => norm('height'), 'Same height: give every selected item the same height (keeps centre and shape)'),
+    button('Width', () => norm('width'), 'Same width: give every selected item the same width (keeps centre and shape)'),
+    button('Size', () => norm('area'), 'Same size: give every selected item the same area (keeps centre and shape)')));
+  buttons(sameBox, button('Straighten', () => actions.straighten(ids()), 'Set rotation to 0'));
   const z = (op: ZOp, t: string, title: string) => button(t, () => actions.reorder(ids(), op), title);
   const orderLbl = h('div', { className: 'sub', textContent: 'Order' });
   secLayout.appendChild(orderLbl);
@@ -653,6 +604,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const single = getUI().selection.length <= 1, hasFrame = !!getProject().canvas.frame;
     alignHint.textContent = !single ? 'Aligns to the selection bounds.' : hasFrame ? 'Aligns to the frame.' : 'One item aligns to the frame — add a frame first.';
     for (const b of alignBtns) b.disabled = single && !hasFrame;
+    sameBox.hidden = getUI().selection.length < 2;
   });
 
   el.appendChild(secExport);   // export last, in every state
@@ -664,14 +616,12 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     secCanvas.hidden = secArrange.hidden = !none;
     secPos.hidden = secStyle.hidden = secLayout.hidden = none;
     secGroup.hidden = !group();
-    secTidy.hidden = s.length < 2;
     secPhoto.hidden = none || !s.every(isPhoto);
     secText.hidden = none || !s.every(isText);
-    secShape.hidden = none || !s.every(isShape);
     if (none) header.textContent = 'Nothing selected';
     else if (s.length === 1) {
       const it = s[0];
-      const kind = it.kind === 'photo' ? 'Photo' : it.kind === 'text' ? 'Text' : it.shape?.type === 'ellipse' ? 'Ellipse' : 'Rectangle';
+      const kind = it.kind === 'photo' ? 'Photo' : 'Text';
       header.textContent = `${kind}${it.locked ? ' (locked)' : ''}${it.hidden ? ' (hidden)' : ''}`;
     } else header.textContent = `${s.length} items selected`;
     for (const f of syncs) f();

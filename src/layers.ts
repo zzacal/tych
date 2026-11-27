@@ -1,5 +1,5 @@
 // Layers list: one row per item, top of the stack first. Click selects (Shift = range, Ctrl/Cmd = toggle),
-// pointer-drag reorders (mapped onto store reorder ops), text buttons toggle hidden / locked / position lock.
+// pointer-drag reorders (mapped onto store reorder ops), text buttons toggle hidden / locked.
 // v4: members of a LayoutGroup are listed indented under a "Group (N)" header row (placed at the group's topmost
 // member) with an Ungroup button; hovering a row highlights the item on the canvas.
 import { actions, getProject, getUI, subscribe } from './store';
@@ -7,7 +7,7 @@ import type { Item, LayoutGroup } from './model';
 
 const DRAG_THRESHOLD = 4;
 
-const KIND_LABEL: Record<Item['kind'], string> = { photo: 'Photo', text: 'Text', shape: 'Shape' };
+const KIND_LABEL: Record<Item['kind'], string> = { photo: 'Photo', text: 'Text' };
 
 export interface LayersOptions {
   /** Hovered item id (null when the pointer leaves the row). */
@@ -19,14 +19,11 @@ export function itemName(it: Readonly<Item>): string {
     const a = getProject().assets.find(x => x.id === it.assetId);
     return a ? a.name : 'Photo';
   }
-  if (it.kind === 'text') {
-    const line = (it.text?.content ?? '').split('\n').map(s => s.trim()).find(s => s) ?? '';
-    return line ? (line.length > 40 ? line.slice(0, 40) + '…' : line) : '(empty text)';
-  }
-  return it.shape?.type === 'ellipse' ? 'Ellipse' : 'Rectangle';
+  const line = (it.text?.content ?? '').split('\n').map(s => s.trim()).find(s => s) ?? '';
+  return line ? (line.length > 40 ? line.slice(0, 40) + '…' : line) : '(empty text)';
 }
 
-interface Row { el: HTMLDivElement; kind: HTMLSpanElement; name: HTMLSpanElement; eye: HTMLButtonElement; lock: HTMLButtonElement; pin: HTMLButtonElement }
+interface Row { el: HTMLDivElement; kind: HTMLSpanElement; name: HTMLSpanElement; eye: HTMLButtonElement; lock: HTMLButtonElement }
 interface GroupRow { el: HTMLDivElement; name: HTMLSpanElement; ungroup: HTMLButtonElement }
 
 /** Move one item to z-index `to` (0 = bottom) using only reorder ops. */
@@ -152,16 +149,15 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
     kind.className = 'kind';
     const name = document.createElement('span');
     name.className = 'lname';
-    const eye = textButton('eye'), lock = textButton('lock'), pin = textButton('pin');
-    const toggle = (key: 'hidden' | 'locked' | 'lockPosition') => {
+    const eye = textButton('eye'), lock = textButton('lock');
+    const toggle = (key: 'hidden' | 'locked') => {
       const it = getProject().items.find(x => x.id === id);
       if (it) actions.updateItem(id, { [key]: !it[key] });
     };
     eye.addEventListener('click', () => toggle('hidden'));
     lock.addEventListener('click', () => toggle('locked'));
-    pin.addEventListener('click', () => toggle('lockPosition'));
-    el.append(kind, name, pin, eye, lock);
-    const row: Row = { el, kind, name, eye, lock, pin };
+    el.append(kind, name, eye, lock);
+    const row: Row = { el, kind, name, eye, lock };
     attachDrag(row, id);
     return row;
   }
@@ -232,12 +228,9 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
         r.eye.title = it.hidden ? 'Hidden — click to show' : 'Click to hide';
         r.lock.textContent = it.locked ? 'Unlock' : 'Lock';
         r.lock.title = it.locked ? 'Locked — click to unlock' : 'Click to lock (cannot be selected or moved on the canvas)';
-        r.pin.textContent = it.lockPosition ? 'Unpin' : 'Pin';
-        r.pin.title = it.lockPosition ? 'Position locked — click to allow moving / resizing' : 'Lock position only (still selectable and editable)';
         r.el.classList.toggle('selected', sel.has(id));
         r.el.classList.toggle('is-hidden', it.hidden);
         r.el.classList.toggle('is-locked', it.locked);
-        r.el.classList.toggle('is-pinned', !!it.lockPosition);
         r.el.classList.toggle('in-group', e.inGroup);
         r.el.setAttribute('aria-selected', String(sel.has(id)));
         node = r.el;

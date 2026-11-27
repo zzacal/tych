@@ -1,14 +1,14 @@
 // Konva-based freeform editor canvas (v4: infinite workspace, optional frame). Draws the project via render.ts
 // (nodes reused by item id) and handles selection / marquee / move + resize snapping (src/snapping.ts: edges, centres,
 // equal gaps, equal sizes) / Transformer resize+rotate (Ctrl/Cmd/Shift = keep ratio, Alt = from centre, Space held =
-// no snapping) / Ctrl-drag photo swap / Alt-drag duplicate / Alt+click cycling / context menu / layout-group gutters /
-// frame editing / crop mode / in-place text editing / view zoom+pan.
+// no snapping) / Ctrl-drag photo swap / Alt-drag duplicate / Alt = resize from centre / context menu / layout-group
+// gutters / frame editing / crop mode / in-place text editing / view zoom+pan.
 // Owner: canvas worker. See CONTRACT.md § Canvas, § v3 Canvas and § v4 Canvas.
 import Konva from 'konva';
 import { contentBounds, exportRegion, photoPlacement, rotatedBounds } from './model';
-import type { CanvasFrame, FrameRect, Item, LayoutGroup, Project } from './model';
+import type { CanvasFrame, FrameRect, Item, LayoutGroup } from './model';
 import { actions, getItem, getProject, getUI, subscribe } from './store';
-import { buildItemNode, localImageAttrs, renderBackground, updateItemNode, type RenderCtx } from './render';
+import { buildItemNode, localImageAttrs, updateItemNode, type RenderCtx } from './render';
 import { measure, roundResize, roundRotation, snapMove, snapResize, spacing, type Guide, type SnapTargets } from './snapping';
 
 export interface CanvasApi {
@@ -90,14 +90,10 @@ function toFrameLocal(f: FrameRect, p: Pt): Pt {
 function insideItem(it: Item, p: Pt): boolean {
   const f = it.frame;
   const l = toFrameLocal(f, p);
-  if (it.kind === 'shape' && it.shape?.type === 'ellipse') {
-    const nx = (l.x - f.w / 2) / (f.w / 2), ny = (l.y - f.h / 2) / (f.h / 2);
-    return nx * nx + ny * ny <= 1;
-  }
   return l.x >= 0 && l.x <= f.w && l.y >= 0 && l.y <= f.h;
 }
 const selectable = (it: Item | undefined): it is Item => !!it && !it.hidden && !it.locked;
-const movable = (it: Item | undefined): it is Item => selectable(it) && !it.lockPosition;
+const movable = (it: Item | undefined): it is Item => selectable(it);
 
 type ClientRectCfg = Parameters<Konva.Group['getClientRect']>[0];
 /**
@@ -115,12 +111,12 @@ function frameClientRect(g: Konva.Group) {
 }
 
 /**
- * Move gesture on an item. `click` = what a click without movement does on release (deferred toggle / Alt cycle);
+ * Move gesture on an item. `click` = what a click without movement does on release (deferred toggle);
  * `special` = what the drag turns into once it starts (Ctrl-drag photo swap / Alt-drag duplicate).
  */
 interface MoveDrag {
   mode: 'move'; pointerId: number; s0: Pt; p0: Pt; started: boolean; frames: { id: string; frame: FrameRect }[]; bounds: Box | null; key: string;
-  hit: string; click: 'toggle' | 'cycle' | null; special: 'swap' | 'dup' | null;
+  hit: string; click: 'toggle' | null; special: 'swap' | 'dup' | null;
   swapTarget: string | null; dup: { from: string[]; to: string[] } | null;
 }
 interface GutterDrag { mode: 'gutter'; pointerId: number; s0: Pt; p0: Pt; started: boolean; g: Gutter; ids: string[] | undefined; applied: number; key: string }
@@ -159,10 +155,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   const docRoot = new Konva.Group({ listening: false });
   const checker = checkerCanvas();
   const frameBg = new Konva.Rect({ x: 0, y: 0, listening: false, visible: false });
-  // frame background photo (cover / tile, blurred): pre-rendered offscreen bitmap, drawn scaled to the frame
-  const bgPhoto = new Konva.Image({ image: undefined, x: 0, y: 0, listening: false, visible: false });
-  let bgPhotoKey = '';
-  let bgPhotoImg: HTMLImageElement | null = null;
   const itemsGroup = new Konva.Group({ listening: false });
   const frameBox: Box = { x: 0, y: 0, w: 0, h: 0 };
   const dim = new Konva.Shape({
@@ -196,7 +188,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   });
   const ghostImg = new Konva.Image({ image: undefined, opacity: GHOST_OPACITY, listening: false });
   cropGhost.add(ghostImg);
-  docRoot.add(frameBg, bgPhoto, itemsGroup, dim, frameBorder, cropGhost);
+  docRoot.add(frameBg, itemsGroup, dim, frameBorder, cropGhost);
   docLayer.add(docRoot);
 
   // --- ui layer: doc-space overlays (guides, outlines, gutters) + screen-space ones (transformer, marquee)
@@ -253,8 +245,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     visible: false,
     boundBoxFunc: (oldBox, newBox): TBox => resizeBox(frameTr, oldBox, newBox),
   });
-  const pins = new Konva.Group({ listening: false });
-  uiLayer.add(uiDoc, regionOutline, tr, frameTr, uiTop, pins, marquee, emptyText);
+  uiLayer.add(uiDoc, regionOutline, tr, frameTr, uiTop, marquee, emptyText);
 
   const nodes = new Map<string, Konva.Group>();
   const nodeKeys = new Map<string, string>();
@@ -279,7 +270,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   let raf = 0;
   let destroyed = false;
   let trIds = '';
-  let trLocked = false;
   let menu: HTMLDivElement | null = null;
   let offscreen = false;
   const offscreenCbs = new Set<(v: boolean) => void>();
@@ -409,35 +399,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     return 'l';
   }
 
-  /** Frame background photo: regenerated only when the image, the settings or the frame size change (and not while
-   *  the frame is being resized — the old bitmap is stretched until transformend). */
-  function syncBgPhoto(project: Readonly<Project>) {
-    const frame = project.canvas.frame, bg = project.canvas.backgroundImage;
-    const asset = bg ? ctx.getAsset(bg.assetId) : undefined;
-    if (!frame || !bg || !asset || asset.missing || frame.w <= 0 || frame.h <= 0) { bgPhoto.visible(false); return; }
-    const img = ctx.getImage(bg.assetId);
-    if (!img) {
-      if (!requested.has(bg.assetId)) { requested.add(bg.assetId); ctx.requestImage(bg.assetId); }
-      bgPhoto.visible(false);
-      return;
-    }
-    requested.delete(bg.assetId);
-    if (!(img.complete && img.naturalWidth > 0)) {
-      if (!waiting.has(img)) { waiting.add(img); img.addEventListener('load', schedule, { once: true }); }
-      bgPhoto.visible(false);
-      return;
-    }
-    const key = [bg.mode, bg.blur, bg.mode === 'tile' ? bg.tileSize : 0, frame.w, frame.h, img.naturalWidth, img.naturalHeight].join('|');
-    const resizing = rs?.kind === 'frame' && !!bgPhoto.image();
-    if ((key !== bgPhotoKey || img !== bgPhotoImg) && !resizing) {
-      bgPhotoKey = key; bgPhotoImg = img;
-      bgPhoto.image(renderBackground(img, img.naturalWidth, img.naturalHeight, frame.w, frame.h, bg));
-    }
-    bgPhoto.position({ x: frame.x, y: frame.y });
-    bgPhoto.size({ width: frame.w, height: frame.h });
-    bgPhoto.visible(true);
-  }
-
   const swappingId = () => (drag?.mode === 'move' && drag.special === 'swap' && drag.started ? drag.hit : null);
 
   function reconcile(items: readonly Item[], editingId: string | null) {
@@ -473,27 +434,10 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const ids = (ui.cropItem || ui.editingText || ui.editingFrame) ? [] : ui.selection.filter(id => selectable(byId.get(id)) && nodes.has(id));
     const k = ids.join(',');
     if (k !== trIds) { trIds = k; tr.nodes(ids.map(id => nodes.get(id)!)); }
-    // lock-position items: selection outline only (no resize / rotate handles)
-    const locked = ids.some(id => byId.get(id)!.lockPosition);
-    if (locked !== trLocked) {
-      trLocked = locked;
-      tr.enabledAnchors(locked ? [] : ANCHORS);
-      tr.rotateEnabled(!locked);
-    }
     if (ids.length && !swappingId()) {
       tr.visible(true);
       tr.forceUpdate();
     } else tr.visible(false);
-    // small pin hint on lock-position items (screen space, just outside the top-right corner of the bounds)
-    pins.destroyChildren();
-    for (const id of ids) {
-      const it = byId.get(id)!;
-      if (!it.lockPosition) continue;
-      const b = rotatedBounds(it.frame);
-      const x = view.x + (b.x + b.w) * view.scale + 8, y = view.y + b.y * view.scale - 10;
-      pins.add(new Konva.Line({ points: [x, y, x, y + 8], stroke: ACCENT, strokeWidth: 1.5, listening: false }));
-      pins.add(new Konva.Circle({ x, y, radius: 3.5, fill: ACCENT, stroke: '#ffffff', strokeWidth: 1, listening: false }));
-    }
   }
 
   function placeOutline(r: Konva.Rect, f: FrameRect, dash: boolean) {
@@ -566,7 +510,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       frameTr.visible(false);
     }
 
-    syncBgPhoto(project);
     reconcile(project.items, editor?.id ?? ui.editingText ?? null);
     syncTransformer(project.items);
 
@@ -980,8 +923,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   function closeMenu() { if (menu) { menu.remove(); menu = null; if (hoverId) { hoverId = null; schedule(); } } }
   function kindName(it: Item) {
     if (it.kind === 'photo') return ctx.getAsset(it.assetId ?? '')?.name ?? 'Photo';
-    if (it.kind === 'text') return 'Text: ' + (it.text?.content.split('\n')[0] ?? '').slice(0, 24);
-    return it.shape?.type === 'ellipse' ? 'Ellipse' : 'Rectangle';
+    return 'Text: ' + (it.text?.content.split('\n')[0] ?? '').slice(0, 24);
   }
   function openMenu(clientX: number, clientY: number) {
     closeMenu();
@@ -1033,9 +975,9 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     row('Delete', has, () => { actions.remove(sel); });
     row('Bring to front', has, () => { actions.reorder(sel, 'front'); });
     row('Send to back', has, () => { actions.reorder(sel, 'back'); });
-    const allLocked = has && sel.every(id => getItem(id)?.lockPosition);
-    row((allLocked ? '✓ ' : '') + 'Lock position', has, () => {
-      batch(() => { for (const id of sel) actions.updateItem(id, { lockPosition: !allLocked }); });
+    const allLocked = has && sel.every(id => getItem(id)?.locked);
+    row((allLocked ? '✓ ' : '') + 'Lock', has, () => {
+      batch(() => { for (const id of sel) actions.updateItem(id, { locked: !allLocked }); });
     });
     document.body.appendChild(m);
     const r = m.getBoundingClientRect();
@@ -1183,8 +1125,9 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (hit) {
       let click: MoveDrag['click'] = null, special: MoveDrag['special'] = null;
       if (e.altKey && !mod && !e.shiftKey) {
-        // Alt+click cycles (on release), Alt-drag duplicates the selection (or the hit item)
-        click = 'cycle'; special = 'dup';
+        // Alt-drag duplicates the selection (or the hit item); a plain Alt+click just selects
+        special = 'dup';
+        if (!getUI().selection.includes(hit.id)) actions.select([hit.id]);
       } else if (mod && !e.shiftKey && hit.kind === 'photo') {
         // Ctrl/Cmd+click toggles (on release), Ctrl/Cmd-drag onto another photo swaps the photos
         click = 'toggle'; special = 'swap';
@@ -1366,14 +1309,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       }
       if (!cancelled && d.dup && d.started) actions.recordDuplicateDelta(d.dup.from, d.dup.to);
       if (!cancelled && !d.started && d.click === 'toggle') actions.toggleSelect(d.hit);
-      if (!cancelled && !d.started && d.click === 'cycle') {
-        // Alt+click: select the next item underneath the pointer (cycles top → bottom → top)
-        const stack = itemsAtDoc(d.p0, selectable);
-        const sel = getUI().selection;
-        const idx = stack.findIndex(it => sel.includes(it.id));
-        const next = stack.length ? stack[(idx + 1) % stack.length] : null;
-        if (next) actions.select([next.id]);
-      }
     }
     render();
   }

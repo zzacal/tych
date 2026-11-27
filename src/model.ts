@@ -8,12 +8,12 @@
 /** Width used by Arrange when there is no frame (and for the first import). */
 export const ARRANGE_WIDTH = 3000;
 
-export type ItemKind = 'photo' | 'text' | 'shape';
-export type Template = 'auto-rows' | 'grid-auto' | '1x2' | '2x1' | '1x3' | '3x1' | '2x2' | '2x3' | '3x2' | '3x3' | 'big-left' | 'big-top';
+export type ItemKind = 'photo' | 'text';
+export type Template = 'auto-rows' | 'grid-auto';
 export type FitMode = 'fill' | 'pad';
 /** How a photo sits in its own frame: cover = fills the frame (cropped), contain = whole photo visible (letterboxed). */
 export type PhotoFit = 'cover' | 'contain';
-export type ExportFormat = 'png' | 'jpeg' | 'webp';
+export type ExportFormat = 'png' | 'jpeg';
 export type AlignOp = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom';
 export type ZOp = 'front' | 'back' | 'forward' | 'backward';
 
@@ -47,7 +47,7 @@ export interface Shadow { enabled: boolean; color: string; opacity: number; blur
  * Styling shared by all kinds.
  * opacity 0..1 applies to the whole item incl. border (shadow opacity is multiplied by it).
  * borderWidth (doc units) is an INNER stroke along the frame edge; radius (doc units) rounds the frame corners
- * and clips photo + border (ellipse shapes ignore radius). Text ignores border/radius (shadow + opacity apply to glyphs).
+ * and clips photo + border. Text ignores border/radius (shadow + opacity apply to glyphs).
  */
 export interface Style { opacity: number; borderWidth: number; borderColor: string; radius: number; shadow: Shadow }
 
@@ -62,15 +62,12 @@ export interface TextProps {
   lineHeight: number;      // multiple of fontSize
 }
 
-export interface ShapeProps { type: 'rect' | 'ellipse'; fill: string }
-
 export interface Item {
   id: string;          // stable unique id ("i1", ...)
   kind: ItemKind;
   frame: FrameRect;
   style: Style;
   locked: boolean;     // locked items cannot be selected/moved on the canvas (select via the layers list)
-  lockPosition: boolean; // position-only lock: selectable and editable (style/crop/text), but cannot move/resize/rotate
   groupId: string | null; // layout group created by Arrange (see LayoutGroup); null = free item
   hidden: boolean;     // hidden items are not drawn and not exported
   // photo only
@@ -80,8 +77,6 @@ export interface Item {
   adjust?: Adjust;
   // text only
   text?: TextProps;
-  // shape only
-  shape?: ShapeProps;
 }
 
 /** Deep-partial patch for actions.updateItem (kind, id, assetId are not patchable — use replacePhoto). */
@@ -91,10 +86,8 @@ export interface ItemPatch {
   crop?: Partial<Crop>;
   adjust?: Partial<Adjust>;
   text?: Partial<TextProps>;
-  shape?: Partial<ShapeProps>;
   locked?: boolean;
   hidden?: boolean;
-  lockPosition?: boolean;
   fit?: PhotoFit;
 }
 
@@ -111,9 +104,6 @@ export interface LayoutGroup {
   itemIds: string[];          // layout order
 }
 
-/** Photo used as the frame background (only drawn/exported inside a frame). */
-export interface BackgroundImage { assetId: string; mode: 'cover' | 'tile'; blur: number; tileSize: number }  // blur & tileSize in doc units
-
 /** Optional export frame ("constrain the canvas"), axis-aligned, document units. */
 export interface CanvasFrame { x: number; y: number; w: number; h: number }
 
@@ -121,9 +111,8 @@ export interface Project {
   version: 3;
   canvas: {
     frame: CanvasFrame | null;    // null = unconstrained (default)
-    background: string | null;    // '#rrggbb', or null = transparent (PNG/WebP; JPEG flattens onto white)
+    background: string | null;    // '#rrggbb', or null = transparent (PNG; JPEG flattens onto white)
     padding: number;              // space around content in the export region when unconstrained
-    backgroundImage: BackgroundImage | null;
   };
   arrange: { template: Template; gap: number; margin: number; fit: FitMode; resizeFrame: boolean }; // settings for the Arrange action
   export: { longEdge: number; format: ExportFormat; quality: number };
@@ -135,7 +124,7 @@ export interface Project {
 export function defaultProject(): Project {
   return {
     version: 3,
-    canvas: { frame: null, background: '#ffffff', padding: 48, backgroundImage: null },
+    canvas: { frame: null, background: '#ffffff', padding: 48 },
     arrange: { template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeFrame: true },
     export: { longEdge: 3000, format: 'jpeg', quality: 92 },
     assets: [],
@@ -151,37 +140,53 @@ export const defaultStyle = (): Style => ({ opacity: 1, borderWidth: 0, borderCo
 export const defaultText = (): TextProps => ({
   content: 'Text', fontFamily: 'Georgia', fontSize: 120, color: '#111111', bold: false, italic: false, align: 'center', lineHeight: 1.2,
 });
-export const defaultShape = (type: ShapeProps['type'] = 'rect'): ShapeProps => ({ type, fill: '#e0e0e0' });
+/** Valid arrange/group templates (see "Loading old files" in CONTRACT.md: unknown → 'grid-auto'). */
+const VALID_TEMPLATES: Template[] = ['auto-rows', 'grid-auto'];
+const validTemplate = (t: unknown, fallback: Template): Template => (VALID_TEMPLATES.includes(t as Template) ? (t as Template) : fallback);
 
-/** Fill in fields missing from older/partial project files. Items without frames get w=h=0 (the store re-arranges those). */
+/**
+ * Fill in fields missing from older/partial project files. Items without frames get w=h=0 (the store re-arranges
+ * those). "Loading old files" rules (CONTRACT.md): items with kind 'shape' are dropped; lockPosition: true becomes
+ * locked: true; unknown arrange/group templates fall back to 'grid-auto'; export format 'webp' becomes 'png';
+ * canvas.backgroundImage is ignored.
+ */
 export function normalizeProject(p: Partial<Omit<Project, 'items' | 'version'>> & { version?: number; items?: Partial<Item>[] }): Project {
   const d = defaultProject();
-  const items = (p.items ?? []).map((it, n) => {
-    const kind: ItemKind = it.kind ?? 'photo';
-    const base: Item = {
-      id: it.id ?? `i${n + 1}`, kind,
-      frame: { x: 0, y: 0, w: 0, h: 0, rotation: 0, ...(it.frame ?? {}) },
-      style: { ...defaultStyle(), ...(it.style ?? {}), shadow: { ...defaultShadow(), ...(it.style?.shadow ?? {}) } },
-      locked: it.locked ?? false, hidden: it.hidden ?? false,
-      lockPosition: it.lockPosition ?? false, groupId: it.groupId ?? null,
-    };
-    if (kind === 'photo') { base.assetId = it.assetId; base.crop = { ...defaultCrop(), ...(it.crop ?? {}) }; base.fit = it.fit ?? 'cover'; base.adjust = { ...defaultAdjust(), ...(it.adjust ?? {}) }; }
-    if (kind === 'text') base.text = { ...defaultText(), ...(it.text ?? {}) };
-    if (kind === 'shape') base.shape = { ...defaultShape(), ...(it.shape ?? {}) };
-    return base;
-  });
+  const items = (p.items ?? [])
+    .filter((it) => (it as { kind?: string }).kind !== 'shape')
+    .map((it, n) => {
+      const kind: ItemKind = it.kind ?? 'photo';
+      const legacyLockPosition = !!(it as { lockPosition?: boolean }).lockPosition;
+      const base: Item = {
+        id: it.id ?? `i${n + 1}`, kind,
+        frame: { x: 0, y: 0, w: 0, h: 0, rotation: 0, ...(it.frame ?? {}) },
+        style: { ...defaultStyle(), ...(it.style ?? {}), shadow: { ...defaultShadow(), ...(it.style?.shadow ?? {}) } },
+        locked: (it.locked ?? false) || legacyLockPosition, hidden: it.hidden ?? false,
+        groupId: it.groupId ?? null,
+      };
+      if (kind === 'photo') { base.assetId = it.assetId; base.crop = { ...defaultCrop(), ...(it.crop ?? {}) }; base.fit = it.fit ?? 'cover'; base.adjust = { ...defaultAdjust(), ...(it.adjust ?? {}) }; }
+      if (kind === 'text') base.text = { ...defaultText(), ...(it.text ?? {}) };
+      return base;
+    });
   // v2 files had canvas {height, background} with an implicit 0..3000 wide canvas → becomes an explicit frame.
+  // canvas.backgroundImage (v4) is ignored — the feature is cut.
   const c = (p.canvas ?? {}) as Partial<Project['canvas']> & { height?: number };
   const frame = c.frame !== undefined ? c.frame : typeof c.height === 'number' ? { x: 0, y: 0, w: ARRANGE_WIDTH, h: c.height } : d.canvas.frame;
   const a = (p.arrange ?? {}) as Partial<Project['arrange']> & { resizeCanvas?: boolean };
+  const exp = (p.export ?? {}) as Partial<Omit<Project['export'], 'format'>> & { format?: string };
+  const groups = ((p as { groups?: LayoutGroup[] }).groups ?? []).map((g) => ({ ...g, template: validTemplate(g?.template, 'grid-auto') }));
   return {
     version: 3,
-    canvas: { frame, background: c.background !== undefined ? c.background : d.canvas.background, padding: c.padding ?? d.canvas.padding, backgroundImage: c.backgroundImage ?? null },
-    arrange: { ...d.arrange, ...a, resizeFrame: a.resizeFrame ?? a.resizeCanvas ?? d.arrange.resizeFrame },
-    export: { ...d.export, ...(p.export ?? {}) },
+    canvas: { frame, background: c.background !== undefined ? c.background : d.canvas.background, padding: c.padding ?? d.canvas.padding },
+    arrange: {
+      ...d.arrange, ...a,
+      template: validTemplate(a.template, 'grid-auto'),
+      resizeFrame: a.resizeFrame ?? a.resizeCanvas ?? d.arrange.resizeFrame,
+    },
+    export: { ...d.export, ...exp, format: exp.format === 'webp' ? 'png' : ((exp.format as ExportFormat | undefined) ?? d.export.format) },
     assets: p.assets ?? [],
     items,
-    groups: (p as { groups?: LayoutGroup[] }).groups ?? [],
+    groups,
   };
 }
 

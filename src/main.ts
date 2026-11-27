@@ -1,6 +1,6 @@
 // App shell: wires store, canvas, tray, layers, inspector, toolbar, dialogs, export and keyboard shortcuts.
 import * as store from './store';
-import { actions, getAsset, getItem, getProject, getUI, subscribe, undo, redo, canUndo, canRedo, type ArrangeOrder } from './store';
+import { actions, getAsset, getItem, getProject, getUI, subscribe, undo, redo, canUndo, canRedo } from './store';
 import * as api from './api';
 import { createCanvas, type CanvasApi } from './canvas';
 import type { RenderCtx } from './render';
@@ -259,7 +259,7 @@ async function exportImage(scope?: ExportScope) {
   if (exporting) return;
   const p = getProject();
   if (!outputSize(p, scope)) {
-    message(scope ? 'Select something visible to export' : 'Nothing to export — add photos, text or shapes first', { error: true });
+    message(scope ? 'Select something visible to export' : 'Nothing to export — add photos or text first', { error: true });
     return;
   }
   try {
@@ -268,7 +268,7 @@ async function exportImage(scope?: ExportScope) {
     exporting = true; updateChrome();
     message('Exporting… preparing layers', { sticky: true });
     const { req, skippedMissing } = await buildExportRequest(getProject(), renderCtx, outPath,
-      (d, t) => message(`Exporting… preparing text and shapes ${d}/${t}`, { sticky: true }), { scope });
+      (d, t) => message(`Exporting… preparing text ${d}/${t}`, { sticky: true }), { scope });
     if (!req.layers.length) { message('Nothing to export — every photo is missing', { error: true }); return; }
     message(`Exporting… 0/${req.layers.length}`, { sticky: true });
     const r = await api.exportCollage(req);
@@ -311,21 +311,6 @@ function arrangeNow() {
   const sel = getUI().selection.filter(id => getItem(id)?.kind === 'photo');
   actions.arrange(sel.length >= 2 ? sel : null);
 }
-/** Selected photos when >= 2 are selected, else null (= all). */
-const arrangeTargets = () => {
-  const sel = getUI().selection.filter(id => getItem(id)?.kind === 'photo');
-  return sel.length >= 2 ? sel : null;
-};
-/** Tidy ops act on the selection (>= 2 items) or everything. */
-const tidyTargets = () => (getUI().selection.length >= 2 ? getUI().selection.slice() : null);
-function tidy(op: 'pack' | 'pile' | 'straighten' | 'spreadEvenly') {
-  const ids = tidyTargets();
-  if (op === 'straighten') { actions.straighten(ids ?? getProject().items.map(it => it.id)); return; }
-  actions[op](ids);
-}
-function arrangeOrdered(order: ArrangeOrder) {
-  actions.arrange(arrangeTargets(), { order });
-}
 function arrangeLabel() {
   const n = getUI().selection.filter(id => getItem(id)?.kind === 'photo').length;
   const t = TEMPLATES.find(x => x[0] === getProject().arrange.template)?.[1] ?? '';
@@ -348,8 +333,6 @@ const toolbar = createToolbar($('toolbar'), {
   newProject: () => void newProject(),
   addPhotos: () => void addPhotos(),
   addText: () => { actions.addText(viewCenter()); },
-  addRect: () => { actions.addShape('rect', viewCenter()); },
-  addEllipse: () => { actions.addShape('ellipse', viewCenter()); },
   toggleFrame,
   open: () => void openProject(),
   save: () => void save(false),
@@ -357,10 +340,6 @@ const toolbar = createToolbar($('toolbar'), {
   undo, redo,
   arrange: arrangeNow,
   setTemplate: t => actions.setArrange({ template: t }),
-  tidy,
-  arrangeOrdered,
-  canTidy: () => true,
-  canOrder: () => true,
   fitView: () => canvas?.fitView(),
   zoom100: () => canvas?.zoomTo100(),
   zoomOut: () => canvas?.zoomBy(1 / 1.25),
@@ -456,7 +435,7 @@ function updateChrome() {
   const ui = getUI(), p = getProject();
   statusText.textContent = statusLine();
   toolbar.update({
-    canUndo: canUndo(), canRedo: canRedo(), hasItems: p.items.length > 0,
+    canUndo: canUndo(), canRedo: canRedo(),
     hasPhotos: p.items.some(it => it.kind === 'photo'), exporting,
     template: p.arrange.template, arrangeLabel: arrangeLabel(),
     hasFrame: !!p.canvas.frame, editingFrame: ui.editingFrame, canExport: !!outputSize(p),
@@ -478,7 +457,7 @@ const recenter = document.createElement('button');
 recenter.type = 'button';
 recenter.className = 'recenter';
 recenter.textContent = 'Recenter';
-recenter.title = 'Bring the collage back into view (Shift+1)';
+recenter.title = `Bring the collage back into view (${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+'}0)`;
 recenter.hidden = true;
 recenter.addEventListener('click', () => { fitAll(); recenter.blur(); });
 stageEl.appendChild(recenter);
@@ -546,7 +525,6 @@ window.addEventListener('keydown', e => {
   }
   if (mod && !e.altKey) {
     let handled = true;
-    const arrow = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, [number, number]>)[e.key];
     if (k === 'n' && !e.shiftKey) void newProject();
     else if (k === 'i') void addPhotos();
     else if (k === 'o') void openProject();
@@ -555,7 +533,6 @@ window.addEventListener('keydown', e => {
     else if (k === 'e') void exportImage();
     else if (typing) handled = false;                        // leave text-editing undo / copy / select-all to the field
     else if (k === 'c' && e.shiftKey) void copyPng();
-    else if (arrow) { if (sel.length) { const st = e.shiftKey ? 50 : 10; actions.nudgeResize(sel.slice(), arrow[0] * st, arrow[1] * st); } }
     else if (k === 'z' && e.shiftKey) redo();
     else if (k === 'z') undo();
     else if (k === 'y') redo();
@@ -592,9 +569,7 @@ window.addEventListener('keydown', e => {
   if (e.shiftKey && !mod) {
     if (e.code === 'KeyH') { e.preventDefault(); flipSelection('flipX'); return; }
     if (e.code === 'KeyV') { e.preventDefault(); flipSelection('flipY'); return; }
-    if (e.code === 'Digit1') { e.preventDefault(); fitAll(); return; }
     if (e.code === 'Digit2') { e.preventDefault(); if (sel.length) fitSelection(); return; }
-    if (e.code === 'Digit0') { e.preventDefault(); canvas?.zoomTo100(); return; }
   }
   if ((e.key === 'Delete' || e.key === 'Backspace') && sel.length) {
     e.preventDefault();

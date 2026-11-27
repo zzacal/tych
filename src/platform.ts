@@ -64,7 +64,6 @@ export async function pickProjectSave(): Promise<string | null> {
 const FORMAT_EXT: Record<ExportFormat, { ext: string; name: string; exts: string[] }> = {
   png: { ext: 'png', name: 'PNG image', exts: ['png'] },
   jpeg: { ext: 'jpg', name: 'JPEG image', exts: ['jpg', 'jpeg'] },
-  webp: { ext: 'webp', name: 'WebP image', exts: ['webp'] },
 };
 
 export async function pickExportPath(format: ExportFormat): Promise<string | null> {

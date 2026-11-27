@@ -422,6 +422,72 @@ gutter moves, pile determinism, pack minimal movement (centre preserved), spread
   (browser) / call `api.autosave(project)` when Rust supports it (feature-detect: catch "unknown command" and fall back
   to localStorage); on startup, if an autosave newer than the last save exists, offer "Recover unsaved work?".
 
+## v5 — Feature cuts (SUPERSEDES everything above where they conflict)
+
+The user reviewed the feature list and asked for these removals. This is a deletion pass: remove the code, the UI,
+the tests and the docs for each cut. Do not add features, do not refactor beyond what a cut requires, do not rename
+things that stay. Old project files must still load (rules under "Loading old files").
+
+### Cuts
+1. **Shapes (rectangle, ellipse)** — gone entirely. `ItemKind = 'photo' | 'text'`. Remove `ShapeProps`, `defaultShape`,
+   `Item.shape`, `ItemPatch.shape`, `actions.addShape`, toolbar Rectangle/Ellipse buttons (`addRect`/`addEllipse`
+   handlers), inspector *Shape* section, shape rendering in `render.ts` (text rasterisation for export stays),
+   shape naming in the layers panel, ellipse special cases in the Style section.
+2. **Frame background photo** — gone entirely. Remove `BackgroundImage`, `Project.canvas.backgroundImage`,
+   `ExportRequest.backgroundImage`, the inspector "Photo bg" row and its Mode/Blur/Tile/Remove box, canvas drawing of
+   it, mock rendering of it, and the Rust cover/tile/blur background path. Background colour / transparent stay.
+   "Fill frame" on a photo stays.
+3. **Pile** — remove `actions.pile`, `pileFrames`, UI.
+4. **Pack, Spread evenly** — remove `actions.pack`, `actions.spreadEvenly`, `packFrames`, `spreadFrames`, UI.
+   **Straighten stays** (`actions.straighten`) as ONE button in the inspector's multi-select *Align* section.
+   The inspector *Tidy* section is removed (see 9 for what moves) and the toolbar "More ▾" menu is removed completely
+   (`TidyOp`, `tidy`, `canTidy`, `arrangeOrdered`, `canOrder` leave `ToolbarHandlers`).
+5. **Order by name / date / shuffle** — kept in ONE place only: the inspector *Group* section buttons. Removed from
+   the toolbar. Reverse-on-repeat is removed: `arrange(ids, { order })` always sorts ascending for 'name'/'date';
+   drop the per-group last-order/direction tracking. Button tooltips lose "(again = reverse)".
+6. **One lock** — `Item.locked` stays (cannot be selected or moved on the canvas; select via the layers list).
+   `Item.lockPosition` and `ItemPatch.lockPosition` are removed with every special case for them (store geometry
+   skips, canvas "outline only, no handles", pin hint, layers toggle, inspector checkbox, disabled position fields).
+   The canvas context-menu entry "Lock position" becomes "Lock" and sets `locked`.
+7. **Frame size presets** — `FRAME_PRESETS` shrinks to exactly: ratios 1:1, 4:5, 3:2, 4:3, 16:9, 9:16; print 4×6 in,
+   5×7 in, 8×10 in; paper A4, Letter. Orientation select and custom W:H stay. Print/paper presets still set the
+   export size spec.
+8. **Arrange templates** — `Template = 'auto-rows' | 'grid-auto'`. Remove the `RxC`, `big-left`, `big-top` code
+   paths in `arrange.ts` and their tests; `TEMPLATES` has two entries. `placed < n` handling may go if nothing can
+   produce it any more.
+9. **Same height / width / size** (`actions.normalize`) is NOT cut: keep it, with its "Match from" select, as a
+   "Make the same" block inside the inspector *Align* section (the old Tidy section's other half).
+10. **Redundant shortcuts** — remove Shift+0 (100%; Ctrl+1 and the button stay), Shift+1 (fit all; Ctrl+0, the Fit
+    button and the Recenter button stay — fix the Recenter tooltip), Ctrl+arrows nudge-resize (`actions.nudgeResize`
+    removed), Alt+click "select next item underneath" on the canvas (right-click "Select layer ›" stays).
+    Shift+2 (fit selection), Shift+H / Shift+V stay.
+12. **WebP export** — `ExportFormat = 'png' | 'jpeg'`. Remove the WebP option, save-dialog filter, mock path and the
+    Rust encoder path (and the `image` crate webp feature if it is only used for encoding output; decoding WebP
+    photos on import must keep working if it works today). Export selection and Copy as PNG stay.
+
+(There is no cut 11: photo tone adjustments stay.)
+
+### Loading old files (`normalizeProject`, `actions.loadProject`, Rust `project.rs` if it validates)
+`Project.version` stays 3. Unknown/removed fields are tolerated and dropped:
+- items with `kind: 'shape'` are dropped by `normalizeProject`; `loadProject` sets `UIState.message` to
+  "N shapes from an older version were removed" when any were dropped (export a small helper or count before/after).
+- `canvas.backgroundImage` ignored. `lockPosition: true` → `locked: true`.
+- `arrange.template` and `groups[].template` not in the new union → `'grid-auto'`.
+- `export.format === 'webp'` → `'png'`.
+The same normalisation applies to autosave recovery (it goes through `loadProject`).
+
+### Ownership for this pass (edit ONLY your files; one owner per file)
+| Worker | Files |
+|---|---|
+| core | `src/model.ts`, `src/api.ts` (types only), `src/store.ts`, `src/store.test.ts`, `src/arrange.ts`, `src/arrange.test.ts`, `src/exportsize.ts`, `src/exportsize.test.ts`, `src/snapping.ts`, `src/snapping.test.ts` |
+| canvas | `src/render.ts`, `src/render.test.ts`, `src/canvas.ts`, `dev/**` |
+| shell | `src/inspector.ts`, `src/toolbar.ts`, `src/main.ts`, `src/layers.ts`, `src/tray.ts`, `src/mock.ts`, `src/exporter.ts`, `src/platform.ts`, `src/styles.css`, `index.html`, `README.md` |
+| rust | `src-tauri/**` |
+
+Workers run at the same time in ONE working tree. While others are mid-edit, `tsc` will show errors in files you do
+not own: ignore those, never "fix" another owner's file, and say in your report what you expect the other owner to
+have done. Do not commit, stash, reset or checkout. Do not run `npm run tauri dev` or `npm run tauri build`.
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),

@@ -1,14 +1,13 @@
-// Konva node factory for collage items (photo / text / shape). No store access.
+// Konva node factory for collage items (photo / text). No store access.
 // Owner: render worker. See CONTRACT.md § Render.
 //
 // Node structure (all children in local coords 0..w × 0..h):
 //   Group(name 'item', id)            x = frame.x + w/2, y = frame.y + h/2, offset (w/2, h/2), rotation, opacity
-//   photo / shape:
+//   photo:
 //     Shape  'shadow'                 custom draw: only the blurred shadow of the (rounded) frame, never the fill
-//     Group  'content'                clipFunc = rounded rect (or ellipse); isolated when opacity < 1
-//       photo: Image 'img' | Rect 'placeholder' (+ dashed 'missing' outline + Text 'missingLabel')
-//       shape: Rect/Ellipse 'fill'
-//       Rect/Ellipse 'border'          inner stroke, inset by bw/2
+//     Group  'content'                clipFunc = rounded rect; isolated when opacity < 1
+//       Image 'img' | Rect 'placeholder' (+ dashed 'missing' outline + Text 'missingLabel')
+//       Rect 'border'                 inner stroke, inset by bw/2
 //   text:
 //     Text 'text'                     Konva shadow on the glyphs
 import Konva from 'konva';
@@ -162,7 +161,7 @@ export function adjustFilter(adjust: Adjust): (imageData: ImageData) => void {
 
 // ---------------------------------------------------------------- node state
 
-interface GeoState { w: number; h: number; r: number; ellipse: boolean; shadow: Shadow | null }
+interface GeoState { w: number; h: number; r: number; shadow: Shadow | null }
 interface ImgState { img: HTMLImageElement | null; key: string }
 
 const geo = new WeakMap<Konva.Group, GeoState>();
@@ -179,8 +178,7 @@ function pathRoundRect(c: CanvasRenderingContext2D, x: number, y: number, w: num
 }
 
 function pathFrame(c: CanvasRenderingContext2D, g: GeoState, dx = 0) {
-  if (g.ellipse) c.ellipse(dx + g.w / 2, g.h / 2, g.w / 2, g.h / 2, 0, 0, Math.PI * 2);
-  else pathRoundRect(c, dx, 0, g.w, g.h, g.r);
+  pathRoundRect(c, dx, 0, g.w, g.h, g.r);
 }
 
 function native(ctx: Konva.Context): CanvasRenderingContext2D {
@@ -227,37 +225,30 @@ function makeContentGroup(state: GeoState): Konva.Group {
   });
 }
 
-function borderNode(ellipse: boolean): Konva.Shape {
-  return ellipse
-    ? new Konva.Ellipse({ name: 'border', radiusX: 1, radiusY: 1, listening: false })
-    : new Konva.Rect({ name: 'border', listening: false });
+function borderNode(): Konva.Shape {
+  return new Konva.Rect({ name: 'border', listening: false });
 }
 
 function buildChildren(group: Konva.Group, item: Item, state: GeoState) {
   group.destroyChildren();
-  group.setAttr('tychKind', item.kind + (item.kind === 'shape' ? ':' + (item.shape?.type ?? 'rect') : ''));
+  group.setAttr('tychKind', item.kind);
   if (item.kind === 'text') {
     group.add(new Konva.Text({ name: 'text', wrap: 'word', padding: 0 }));
     return;
   }
   const content = makeContentGroup(state);
-  if (item.kind === 'photo') {
-    content.add(
-      new Konva.Rect({ name: 'placeholder', fill: PLACEHOLDER }),
-      new Konva.Image({ name: 'img', image: undefined }),
-      new Konva.Rect({ name: 'missing', stroke: MISSING, fillEnabled: false, listening: false }),
-      new Konva.Text({ name: 'missingLabel', fill: MISSING, align: 'center', verticalAlign: 'middle', wrap: 'char', listening: false, fontFamily: 'system-ui, sans-serif' }),
-    );
-  } else {
-    const ell = item.shape?.type === 'ellipse';
-    content.add(ell ? new Konva.Ellipse({ name: 'fill', radiusX: 1, radiusY: 1 }) : new Konva.Rect({ name: 'fill' }));
-  }
-  content.add(borderNode(item.kind === 'shape' && item.shape?.type === 'ellipse'));
+  content.add(
+    new Konva.Rect({ name: 'placeholder', fill: PLACEHOLDER }),
+    new Konva.Image({ name: 'img', image: undefined }),
+    new Konva.Rect({ name: 'missing', stroke: MISSING, fillEnabled: false, listening: false }),
+    new Konva.Text({ name: 'missingLabel', fill: MISSING, align: 'center', verticalAlign: 'middle', wrap: 'char', listening: false, fontFamily: 'system-ui, sans-serif' }),
+  );
+  content.add(borderNode());
   group.add(makeShadowShape(state), content);
 }
 
 function kindKey(item: Item) {
-  return item.kind + (item.kind === 'shape' ? ':' + (item.shape?.type ?? 'rect') : '');
+  return item.kind;
 }
 
 // ---------------------------------------------------------------- public API
@@ -271,7 +262,7 @@ export function buildItemNode(item: Item, ctx: RenderCtx): Konva.Group {
 export function updateItemNode(group: Konva.Group, item: Item, ctx: RenderCtx): void {
   const f = item.frame, w = Math.max(1e-3, f.w), h = Math.max(1e-3, f.h);
   let state = geo.get(group);
-  if (!state) { state = { w, h, r: 0, ellipse: false, shadow: null }; geo.set(group, state); }
+  if (!state) { state = { w, h, r: 0, shadow: null }; geo.set(group, state); }
   if (group.getAttr('tychKind') !== kindKey(item)) buildChildren(group, item, state);
 
   group.setAttrs({
@@ -297,31 +288,21 @@ export function updateItemNode(group: Konva.Group, item: Item, ctx: RenderCtx): 
     return;
   }
 
-  const ellipse = item.kind === 'shape' && item.shape?.type === 'ellipse';
-  const r = ellipse ? 0 : clampRadius(st.radius, w, h);
+  const r = clampRadius(st.radius, w, h);
   const bw = clampBorder(st.borderWidth, w, h);
-  state.w = w; state.h = h; state.r = r; state.ellipse = ellipse; state.shadow = shadow;
+  state.w = w; state.h = h; state.r = r; state.shadow = shadow;
 
   const shadowNode = group.findOne<Konva.Shape>('.shadow')!;
   shadowNode.setAttrs({ width: w, height: h, visible: !!shadow });
   const content = group.findOne<Konva.Group>('.content')!;
-  // composite fill/photo + border as one image so a translucent item doesn't show the photo under its border
+  // composite photo + border as one image so a translucent item doesn't show the photo under its border
   content.isolated(st.opacity < 1);
 
   const border = content.findOne<Konva.Shape>('.border')!;
   if (bw > 0) {
-    if (ellipse) border.setAttrs({ x: w / 2, y: h / 2, radiusX: Math.max(0, w / 2 - bw / 2), radiusY: Math.max(0, h / 2 - bw / 2) });
-    else border.setAttrs({ x: bw / 2, y: bw / 2, width: w - bw, height: h - bw, cornerRadius: Math.max(0, r - bw / 2) });
+    border.setAttrs({ x: bw / 2, y: bw / 2, width: w - bw, height: h - bw, cornerRadius: Math.max(0, r - bw / 2) });
     border.setAttrs({ visible: true, stroke: st.borderColor, strokeWidth: bw, fillEnabled: false });
   } else border.visible(false);
-
-  if (item.kind === 'shape') {
-    const fill = content.findOne<Konva.Shape>('.fill')!;
-    if (ellipse) fill.setAttrs({ x: w / 2, y: h / 2, radiusX: w / 2, radiusY: h / 2 });
-    else fill.setAttrs({ x: 0, y: 0, width: w, height: h, cornerRadius: r });
-    fill.fill(item.shape?.fill ?? '#e0e0e0');
-    return;
-  }
 
   // photo
   const asset = item.assetId ? ctx.getAsset(item.assetId) : undefined;
@@ -401,114 +382,4 @@ export async function rasterizeItem(item: Item, ctx: RenderCtx, scale: number): 
     stage.destroy();
     div.remove();
   }
-}
-
-
-// ---------------------------------------------------------------- frame background photo
-// Same model as the Rust export (`render_background`): cover = scale to cover the region (+3σ overscan on every side,
-// so a blur never fades the edges), centred; tile = repeat from the region's top-left, `tileSize` doc units wide
-// (height by the photo's aspect); blur = gaussian sigma blur/2 doc units. Rendered once into a small offscreen canvas
-// (long edge <= maxEdge px, and reduced further for big blurs so sigma ≈ 2 px) and drawn scaled to the frame.
-
-export const BG_MAX_EDGE = 2048;
-/** Long-edge cap for a blurred background when the blur runs on the CPU (Konva stack blur). */
-export const BG_MAX_EDGE_CPU_BLUR = 1024;
-
-let nativeBlur: boolean | undefined;
-/** Override the native-blur detection (undefined = detect again). For tests / debugging. */
-export function setNativeCanvasBlur(v: boolean | undefined) { nativeBlur = v; }
-function nativeCanvasBlur(): boolean {
-  if (nativeBlur === undefined) {
-    const g = document.createElement('canvas').getContext('2d') as (CanvasRenderingContext2D & { filter?: string }) | null;
-    nativeBlur = !!g && typeof g.filter === 'string' && ((g.filter = 'blur(2px)'), g.filter === 'blur(2px)');
-  }
-  return nativeBlur;
-}
-
-export interface BackgroundPlan {
-  res: number;     // bitmap px per doc unit
-  w: number;       // bitmap size of the frame region
-  h: number;
-  pad: number;     // overscan px on every side (3σ when blurred)
-  sigma: number;   // gaussian sigma in bitmap px (0 = no blur)
-  radius: number;  // Konva stack-blur radius matching sigma
-}
-
-/** Stack blur radius whose kernel variance r(r+2)/6 equals sigma². */
-export function stackBlurRadius(sigma: number): number {
-  return sigma > 0 ? Math.max(1, Math.round(Math.sqrt(1 + 6 * sigma * sigma) - 1)) : 0;
-}
-
-export function backgroundPlan(fw: number, fh: number, blur: number, maxEdge = BG_MAX_EDGE): BackgroundPlan {
-  const long = Math.max(fw, fh, 1e-6);
-  const res0 = maxEdge / long;
-  const sigmaDoc = Number.isFinite(blur) ? Math.max(0, blur) / 2 : 0;
-  const sigma0 = sigmaDoc * res0;
-  if (sigma0 < 0.3) return { res: res0, w: Math.max(1, Math.round(fw * res0)), h: Math.max(1, Math.round(fh * res0)), pad: 0, sigma: 0, radius: 0 };
-  const res = sigma0 > 2 ? res0 / (sigma0 / 2) : res0;
-  const sigma = sigmaDoc * res;
-  return { res, w: Math.max(1, Math.round(fw * res)), h: Math.max(1, Math.round(fh * res)), pad: Math.ceil(3 * sigma), sigma, radius: stackBlurRadius(sigma) };
-}
-
-/** Rendered background for an fw×fh doc-unit frame; draw it scaled to fw×fh. */
-export function renderBackground(
-  img: CanvasImageSource, iw: number, ih: number, fw: number, fh: number,
-  bg: { mode: 'cover' | 'tile'; blur: number; tileSize: number }, maxEdge = BG_MAX_EDGE,
-): HTMLCanvasElement {
-  // Blur: the 2D context's native gaussian `filter` where available (GPU, exact); else Konva's stack blur filter at a
-  // smaller bitmap (it runs on the CPU).
-  const native = nativeCanvasBlur();
-  const pl = backgroundPlan(fw, fh, bg.blur, native ? maxEdge : Math.min(maxEdge, BG_MAX_EDGE_CPU_BLUR));
-  const PW = pl.w + 2 * pl.pad, PH = pl.h + 2 * pl.pad;
-  const work = document.createElement('canvas');
-  work.width = PW; work.height = PH;
-  const g = work.getContext('2d', { willReadFrequently: pl.radius > 0 && !native })!;
-  g.imageSmoothingEnabled = true;
-  g.imageSmoothingQuality = 'high';
-  if (iw > 0 && ih > 0) {
-    if (bg.mode === 'tile') {
-      const tileDoc = Number.isFinite(bg.tileSize) && bg.tileSize > 0 ? bg.tileSize : 400;
-      // exact (fractional) tile size: the bitmap is low-res, rounding here would drift the grid visibly
-      const tw = Math.max(1 / 8, tileDoc * pl.res), th = Math.max(1 / 8, tileDoc * pl.res * ih / iw);
-      const x0 = pl.pad - Math.ceil(pl.pad / tw) * tw, y0 = pl.pad - Math.ceil(pl.pad / th) * th;
-      const pw = Math.max(1, Math.round(tw)), ph = Math.max(1, Math.round(th));
-      const pat = pw * ph <= PW * PH && typeof DOMMatrix !== 'undefined' ? (() => {
-        // small tiles: resize once, then fill with a pattern anchored at the region's top-left
-        const t = document.createElement('canvas');
-        t.width = pw; t.height = ph;
-        const tg = t.getContext('2d')!;
-        tg.imageSmoothingQuality = 'high';
-        tg.drawImage(img, 0, 0, pw, ph);
-        const pt = g.createPattern(t, 'repeat');
-        pt?.setTransform(new DOMMatrix([tw / pw, 0, 0, th / ph, x0, y0]));
-        return pt;
-      })() : null;
-      if (pat) {
-        g.fillStyle = pat;
-        g.fillRect(0, 0, PW, PH);
-      } else {
-        for (let y = y0; y < PH; y += th) for (let x = x0; x < PW; x += tw) g.drawImage(img, x, y, tw, th);
-      }
-    } else {
-      const s = Math.max(PW / iw, PH / ih), w = iw * s, h = ih * s;
-      g.drawImage(img, (PW - w) / 2, (PH - h) / 2, w, h);
-    }
-  }
-  if (pl.radius <= 0) return work;
-  if (native) {
-    const out = document.createElement('canvas');
-    out.width = pl.w; out.height = pl.h;
-    const og = out.getContext('2d')!;
-    og.filter = `blur(${pl.sigma}px)`;
-    og.drawImage(work, -pl.pad, -pl.pad);
-    return out;
-  }
-  const data = g.getImageData(0, 0, PW, PH);
-  const radius = pl.radius;
-  (Konva.Filters.Blur as unknown as (this: { blurRadius(): number }, d: ImageData, pixelRatio?: number) => void)
-    .call({ blurRadius: () => radius }, data, 1);
-  const out = document.createElement('canvas');
-  out.width = pl.w; out.height = pl.h;
-  out.getContext('2d')!.putImageData(data, -pl.pad, -pl.pad);
-  return out;
 }

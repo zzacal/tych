@@ -61,8 +61,6 @@ document.getElementById('z100')!.onclick = () => canvas.zoomTo100();
 document.getElementById('add')!.onclick = () => addPhotos(1);
 document.getElementById('missing')!.onclick = () => addPhotos(1, true);
 document.getElementById('text')!.onclick = () => actions.addText(canvas.viewCenter());
-document.getElementById('rect')!.onclick = () => actions.addShape('rect', canvas.viewCenter());
-document.getElementById('ell')!.onclick = () => actions.addShape('ellipse', canvas.viewCenter());
 document.getElementById('addframe')!.onclick = () => { actions.frameToContent(); actions.setEditingFrame(true); };
 document.getElementById('editframe')!.onclick = () => actions.setEditingFrame(!getUI().editingFrame);
 document.getElementById('noframe')!.onclick = () => { actions.setEditingFrame(false); actions.setFrame(null); };
@@ -71,8 +69,8 @@ document.getElementById('arrange')!.onclick = () => { actions.arrange(null); };
 document.getElementById('contain')!.onclick = () => {
   for (const id of getUI().selection) { const it = getItem(id); if (it?.kind === 'photo') actions.updateItem(id, { fit: it.fit === 'contain' ? 'cover' : 'contain' }); }
 };
-document.getElementById('lockpos')!.onclick = () => {
-  for (const id of getUI().selection) actions.updateItem(id, { lockPosition: !getItem(id)?.lockPosition });
+document.getElementById('lock')!.onclick = () => {
+  for (const id of getUI().selection) actions.updateItem(id, { locked: !getItem(id)?.locked });
 };
 const off = document.getElementById('off')!;
 canvas.onOffscreenChange((v) => { off.textContent = v ? '[content off-screen]' : ''; });

@@ -5,9 +5,8 @@
 //!   opacity, shadow, rotation about the frame centre).
 //! - `raster`: a PNG pre-rendered by the frontend (text/shapes), alpha-composited axis-aligned.
 //!
-//! Output formats: PNG, JPEG (quality honoured), WebP. WebP is encoded LOSSLESS (the `image` crate only ships a
-//! lossless WebP encoder), so `quality` is ignored for WebP. PNG/WebP keep alpha when the result has any transparency;
-//! JPEG flattens it onto white.
+//! Output formats: PNG, JPEG (quality honoured). PNG keeps alpha when the result has any transparency; JPEG
+//! flattens it onto white.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -169,37 +168,6 @@ pub enum ExportFormat {
     Png,
     #[serde(alias = "jpg")]
     Jpeg,
-    /// Lossless; quality is ignored.
-    Webp,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum BackgroundMode {
-    /// Scale to cover the whole export region, centred.
-    #[default]
-    Cover,
-    /// Repeat from the region's top-left at `tileSize` doc units wide (height by the photo's aspect).
-    Tile,
-}
-
-/// Photo drawn over `background` and under every layer, covering the whole output.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct BackgroundImageSpec {
-    pub path: String,
-    #[serde(default)]
-    pub mode: BackgroundMode,
-    /// Gaussian blur, doc units; sigma = blur / 2 (same convention as the shadow).
-    #[serde(default)]
-    pub blur: f64,
-    /// Tile width in doc units (tile mode).
-    #[serde(default = "default_tile_size")]
-    pub tile_size: f64,
-}
-
-fn default_tile_size() -> f64 {
-    600.0
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -213,8 +181,6 @@ pub struct ExportRequest {
     pub quality: u8,
     pub out_path: String,
     pub layers: Vec<ExportLayer>,
-    #[serde(default)]
-    pub background_image: Option<BackgroundImageSpec>,
     /// Put the rendered image on the system clipboard (also writes `out_path` when it is non-empty).
     #[serde(default)]
     pub to_clipboard: bool,
@@ -1020,146 +986,8 @@ fn prepare_raster(r: &ExportRaster, k: f64) -> Result<Prepared, String> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Background image
+// Decoded-source cache
 // ---------------------------------------------------------------------------------------------------------------
-
-/// Gaussian blur of a straight-alpha RGBA image (premultiplied while blurring; one channel plane at a time to keep
-/// memory down). Zero outside the image — callers pad by 3σ.
-fn blur_rgba(img: &mut RgbaImage, sigma: f64) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if sigma < 0.3 || w == 0 || h == 0 {
-        return;
-    }
-    let opaque = img.pixels().all(|p| p[3] == 255);
-    if !opaque {
-        for p in img.pixels_mut() {
-            let a = p[3] as u32;
-            for k in 0..3 {
-                p[k] = ((p[k] as u32 * a + 127) / 255) as u8;
-            }
-        }
-    }
-    for ch in 0..(if opaque { 3 } else { 4 }) {
-        let mut plane: Vec<f32> = img.as_raw().chunks_exact(4).map(|p| p[ch] as f32).collect();
-        gaussian_blur(&mut plane, w, h, sigma);
-        let buf: &mut [u8] = img;
-        buf.par_chunks_mut(4 * 1024)
-            .zip(plane.par_chunks(1024))
-            .for_each(|(px, vals)| {
-                for (p, v) in px.chunks_exact_mut(4).zip(vals) {
-                    p[ch] = v.round().clamp(0.0, 255.0) as u8;
-                }
-            });
-    }
-    if !opaque {
-        unpremultiply(img);
-    }
-}
-
-/// The frame background photo at output size (`out_w`×`out_h`, straight alpha). cover = scale to cover the region,
-/// centred; tile = repeat from the region's top-left, `tileSize` doc units wide. Blur sigma = blur/2 × k; the source is
-/// drawn 3σ larger on every side (no faded edges) and, for sigma > 2 px, at a reduced scale (blur cost and memory
-/// independent of the output size), then scaled back up.
-fn render_background(
-    img: &DynamicImage,
-    bg: &BackgroundImageSpec,
-    k: f64,
-    out_w: u32,
-    out_h: u32,
-) -> RgbaImage {
-    let (iw, ih) = (img.width(), img.height());
-    if iw == 0 || ih == 0 {
-        return RgbaImage::new(out_w, out_h);
-    }
-    let sigma = finite_or(bg.blur, 0.0).max(0.0) / 2.0 * k;
-    let pad = if sigma >= 0.3 {
-        (3.0 * sigma).ceil() as u32
-    } else {
-        0
-    };
-    let (pw, ph) = (out_w + 2 * pad, out_h + 2 * pad);
-    let d = if sigma > 2.0 { sigma / 2.0 } else { 1.0 };
-    let sw = ((pw as f64 / d).ceil() as u32).clamp(1, pw);
-    let sh = ((ph as f64 / d).ceil() as u32).clamp(1, ph);
-    let (sx, sy) = (sw as f64 / pw as f64, sh as f64 / ph as f64);
-    let mut src = RgbaImage::new(sw, sh);
-    let cover = CropSpec::default();
-    match bg.mode {
-        BackgroundMode::Cover => {
-            let r = Rect {
-                x: 0.0,
-                y: 0.0,
-                w: sw as f64,
-                h: sh as f64,
-            };
-            if let Some((dx, dy, t)) =
-                render_photo_content(img, r, cover, PhotoFit::Cover, false, false, sw, sh)
-            {
-                image::imageops::replace(&mut src, &t, dx as i64, dy as i64);
-            }
-        }
-        BackgroundMode::Tile => {
-            let tile_doc = finite_or(bg.tile_size, default_tile_size()).max(1e-3);
-            let tw = ((tile_doc * k * sx).round() as i64).max(1);
-            let th = ((tile_doc * k * sx * ih as f64 / iw as f64).round() as i64).max(1);
-            // Region origin in source px; tiles start there and repeat in both directions.
-            let (ox, oy) = (
-                (pad as f64 * sx).round() as i64,
-                (pad as f64 * sy).round() as i64,
-            );
-            let x_start = ox - (ox + tw - 1) / tw * tw;
-            let y_start = oy - (oy + th - 1) / th * th;
-            // Small tiles: resize once and repeat. Tiles larger than the output: render only the visible part.
-            let once = (tw as u64 * th as u64) <= (sw as u64 * sh as u64);
-            let resized = once.then(|| {
-                img.resize_exact(tw as u32, th as u32, FilterType::Lanczos3)
-                    .to_rgba8()
-            });
-            let mut y = y_start;
-            while y < sh as i64 {
-                let mut x = x_start;
-                while x < sw as i64 {
-                    match &resized {
-                        Some(t) => image::imageops::replace(&mut src, t, x, y),
-                        None => {
-                            let r = Rect {
-                                x: x as f64,
-                                y: y as f64,
-                                w: tw as f64,
-                                h: th as f64,
-                            };
-                            if let Some((dx, dy, t)) = render_photo_content(
-                                img,
-                                r,
-                                cover,
-                                PhotoFit::Cover,
-                                false,
-                                false,
-                                sw,
-                                sh,
-                            ) {
-                                image::imageops::replace(&mut src, &t, dx as i64, dy as i64);
-                            }
-                        }
-                    }
-                    x += tw;
-                }
-                y += th;
-            }
-        }
-    }
-    blur_rgba(&mut src, sigma * sx);
-    let full = if (sw, sh) == (pw, ph) {
-        src
-    } else {
-        resize_premultiplied(&src, pw, ph, FilterType::Triangle)
-    };
-    if pad == 0 {
-        full
-    } else {
-        image::imageops::crop_imm(&full, pad, pad, out_w, out_h).to_image()
-    }
-}
 
 type Slot = (Mutex<Option<Arc<DynamicImage>>>, AtomicUsize);
 
@@ -1169,16 +997,12 @@ struct SourceCache {
 }
 
 impl SourceCache {
-    /// `extra`: further users of a path (the background image).
-    fn new(layers: &[ExportLayer], extra: Option<&str>) -> Self {
+    fn new(layers: &[ExportLayer]) -> Self {
         let mut entries: HashMap<String, Slot> = HashMap::new();
-        let paths = layers
-            .iter()
-            .filter_map(|l| match l {
-                ExportLayer::Photo(p) => Some(p.path.as_str()),
-                _ => None,
-            })
-            .chain(extra);
+        let paths = layers.iter().filter_map(|l| match l {
+            ExportLayer::Photo(p) => Some(p.path.as_str()),
+            _ => None,
+        });
         for path in paths {
             {
                 entries
@@ -1250,42 +1074,27 @@ where
     let total = req.layers.len();
     progress(0, total);
     let done = AtomicUsize::new(0);
-    let bg_spec = req
-        .background_image
-        .as_ref()
-        .filter(|b| !b.path.trim().is_empty());
-    let cache = SourceCache::new(&req.layers, bg_spec.map(|b| b.path.as_str()));
+    let cache = SourceCache::new(&req.layers);
 
-    let prepare_bg = || -> Result<Option<RgbaImage>, String> {
-        let Some(b) = bg_spec else { return Ok(None) };
-        let res = cache
-            .get(&b.path)
-            .map(|img| render_background(&img, b, k, out_w, out_h));
-        cache.release(&b.path);
-        res.map(Some)
-    };
-    let prepare_layers = || -> Result<Vec<Prepared>, String> {
-        req.layers
-            .par_iter()
-            .map(|layer| {
-                let res = match layer {
-                    ExportLayer::Photo(p) => {
-                        let res = cache
-                            .get(&p.path)
-                            .and_then(|img| prepare_photo(&img, p, k, out_w, out_h));
-                        cache.release(&p.path);
-                        res
-                    }
-                    ExportLayer::Raster(r) => prepare_raster(r, k),
-                }?;
-                let n = done.fetch_add(1, Ordering::SeqCst) + 1;
-                progress(n, total);
-                Ok(res)
-            })
-            .collect::<Result<_, String>>()
-    };
-    let (bg_layer, prepared) = rayon::join(prepare_bg, prepare_layers);
-    let (bg_layer, prepared) = (bg_layer?, prepared?);
+    let prepared: Vec<Prepared> = req
+        .layers
+        .par_iter()
+        .map(|layer| {
+            let res = match layer {
+                ExportLayer::Photo(p) => {
+                    let res = cache
+                        .get(&p.path)
+                        .and_then(|img| prepare_photo(&img, p, k, out_w, out_h));
+                    cache.release(&p.path);
+                    res
+                }
+                ExportLayer::Raster(r) => prepare_raster(r, k),
+            }?;
+            let n = done.fetch_add(1, Ordering::SeqCst) + 1;
+            progress(n, total);
+            Ok(res)
+        })
+        .collect::<Result<_, String>>()?;
 
     // The canvas is kept premultiplied while compositing (identical to straight alpha when the background is opaque).
     let bg = match background {
@@ -1293,9 +1102,6 @@ where
         None => Rgba([0, 0, 0, 0]),
     };
     let mut canvas = RgbaImage::from_pixel(out_w, out_h, bg);
-    if let Some(b) = &bg_layer {
-        blit(&mut canvas, b, 0, 0);
-    }
     for p in &prepared {
         match p {
             Prepared::Empty => {}
@@ -1320,8 +1126,8 @@ where
     Ok(canvas)
 }
 
-/// Encode to PNG, JPEG (quality clamped to 1..=100) or lossless WebP (quality ignored). If any pixel is not
-/// opaque, PNG/WebP are written as RGBA and JPEG is flattened onto white; otherwise RGB.
+/// Encode to PNG or JPEG (quality clamped to 1..=100). If any pixel is not opaque, PNG is written as RGBA and
+/// JPEG is flattened onto white; otherwise RGB.
 pub fn encode_to_file(
     img: &RgbaImage,
     format: ExportFormat,
@@ -1351,22 +1157,6 @@ pub fn encode_to_file(
         ExportFormat::Png => {
             let rgb: RgbImage = img.convert();
             rgb.write_to(&mut w, image::ImageFormat::Png)
-        }
-        ExportFormat::Webp if has_alpha => image::codecs::webp::WebPEncoder::new_lossless(&mut w)
-            .encode(
-                img.as_raw(),
-                img.width(),
-                img.height(),
-                image::ExtendedColorType::Rgba8,
-            ),
-        ExportFormat::Webp => {
-            let rgb: RgbImage = img.convert();
-            image::codecs::webp::WebPEncoder::new_lossless(&mut w).encode(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
-                image::ExtendedColorType::Rgb8,
-            )
         }
     };
     res.map_err(|e| format!("Cannot encode {}: {e}", out.display()))?;

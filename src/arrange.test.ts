@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  arrangeFrames, boxesOverlap, defaultPhotoFrame, gutterMove, mulberry32, optimalPartitions, packFrames, partitionRows, pileFrames, spreadFrames,
-  templateCells, GUTTER_MIN_SIZE, OPTIMAL_PARTITION_MAX, PILE_ROTATION,
+  arrangeFrames, defaultPhotoFrame, gutterMove, mulberry32, optimalPartitions, partitionRows,
+  templateCells, GUTTER_MIN_SIZE, OPTIMAL_PARTITION_MAX,
 } from './arrange';
 import type { ArrangeOpts } from './arrange';
-import { ARRANGE_WIDTH, rotatedBounds } from './model';
+import { ARRANGE_WIDTH } from './model';
 import type { FrameRect, Template } from './model';
 
 const W = ARRANGE_WIDTH;
@@ -117,84 +117,39 @@ describe('auto-rows', () => {
   });
 });
 
-describe('grid templates', () => {
-  const dims: [Template, number, number][] = [
-    ['1x2', 1, 2], ['2x1', 2, 1], ['1x3', 1, 3], ['3x1', 3, 1], ['2x2', 2, 2], ['2x3', 2, 3], ['3x2', 3, 2], ['3x3', 3, 3],
-  ];
-  for (const [t, r, c] of dims) {
-    it(`${t}: ${r * c} equal cells, gaps and margins, keeps canvas height`, () => {
-      const n = r * c;
-      const res = arrangeFrames(Array(n).fill(1.5), canvas, opts({ template: t, resizeFrame: false }));
-      expect(templateCells(t as Exclude<Template, 'auto-rows'>, n)).toBe(n);
+describe('grid-auto', () => {
+  it('ceil(sqrt(n)) columns, equal cells, gaps and margins, keeps canvas height', () => {
+    const cases: [number, number, number][] = [[1, 1, 1], [2, 2, 1], [5, 3, 2], [9, 3, 3], [10, 4, 3]];
+    for (const [n, cols, rows] of cases) {
+      const res = arrangeFrames(Array(n).fill(1), canvas, opts({ template: 'grid-auto', resizeFrame: false }));
+      expect(templateCells('grid-auto', n)).toBe(cols * rows);
       expect(res.placed).toBe(n);
       expect(res.height).toBe(2250);
-      const cw = (W - 96 - 24 * (c - 1)) / c, ch = (2250 - 96 - 24 * (r - 1)) / r;
-      res.frames.forEach((f, k) => {
-        const i = Math.floor(k / c), j = k % c;
-        close(f.x, 48 + j * (cw + 24)); close(f.y, 48 + i * (ch + 24)); close(f.w, cw); close(f.h, ch);
-        expect(f.rotation).toBe(0);
-      });
-    });
-    it(`${t}: resizeFrame makes cells match the average aspect`, () => {
-      const res = arrangeFrames(Array(r * c).fill(0.8), canvas, opts({ template: t }));
-      res.frames.forEach((f) => close(f.w / f.h, 0.8));
-      close(res.height, Math.max(...res.frames.map((f) => f.y + f.h)) + 48);
-    });
-  }
-
-  it('grid-auto uses ceil(sqrt(n)) columns', () => {
-    for (const [n, cols, rows] of [[1, 1, 1], [2, 2, 1], [5, 3, 2], [9, 3, 3], [10, 4, 3]]) {
-      const res = arrangeFrames(Array(n).fill(1), canvas, opts({ template: 'grid-auto' }));
-      expect(res.placed).toBe(n);
       const xs = new Set(res.frames.map((f) => Math.round(f.x))), ys = new Set(res.frames.map((f) => Math.round(f.y)));
       expect(xs.size).toBe(cols);
       expect(ys.size).toBe(rows);
-      res.frames.forEach((f) => { close(f.w, res.frames[0].w); close(f.h, res.frames[0].h); close(f.w / f.h, 1); });
+      res.frames.forEach((f) => { close(f.w, res.frames[0].w); close(f.h, res.frames[0].h); });
     }
   });
 
-  it('big-left: left 2/3 full height, two stacked on the right', () => {
-    const res = arrangeFrames([1, 1, 1], canvas, opts({ template: 'big-left', resizeFrame: false }));
-    const [a, b, c] = res.frames;
-    const iw = W - 96, ih = 2250 - 96;
-    close(a.x, 48); close(a.y, 48); close(a.h, ih); close(a.w, ((iw - 24) * 2) / 3);
-    close(b.x, a.x + a.w + 24); close(b.w, iw - 24 - a.w); close(b.y, 48);
-    close(c.x, b.x); close(c.y, b.y + b.h + 24); close(c.y + c.h, 2250 - 48); close(b.h, c.h);
+  it('resizeFrame makes cells match the average aspect', () => {
+    const res = arrangeFrames(Array(9).fill(0.8), canvas, opts({ template: 'grid-auto' }));
+    res.frames.forEach((f) => close(f.w / f.h, 0.8));
+    close(res.height, Math.max(...res.frames.map((f) => f.y + f.h)) + 48);
   });
 
-  it('big-top: top 2/3 full width, two side by side below', () => {
-    const res = arrangeFrames([1, 1, 1], canvas, opts({ template: 'big-top', resizeFrame: false }));
-    const [a, b, c] = res.frames;
-    const iw = W - 96, ih = 2250 - 96;
-    close(a.x, 48); close(a.y, 48); close(a.w, iw); close(a.h, ((ih - 24) * 2) / 3);
-    close(b.y, a.y + a.h + 24); close(c.y, b.y); close(b.x, 48); close(c.x, b.x + b.w + 24);
-    close(c.x + c.w, W - 48); close(b.y + b.h, 2250 - 48); close(b.w, c.w);
-  });
-
-  it('big-left/big-top with resizeFrame: small cells match the average aspect', () => {
-    for (const t of ['big-left', 'big-top'] as const) {
-      const res = arrangeFrames([1.5, 1.5, 1.5], canvas, opts({ template: t }));
-      close(res.frames[1].w / res.frames[1].h, 1.5);
-      close(res.frames[2].w / res.frames[2].h, 1.5);
+  it('every item always gets a cell (cols×rows >= n): placed === n', () => {
+    for (const n of [1, 2, 3, 4, 5, 7, 10]) {
+      const res = arrangeFrames(Array(n).fill(1), canvas, opts({ template: 'grid-auto' }));
+      expect(res.placed).toBe(n);
+      expect(res.frames.length).toBe(n);
     }
-  });
-
-  it('items beyond the cell count are not placed', () => {
-    const res = arrangeFrames([1, 1, 1, 1, 1], canvas, opts({ template: '2x2' }));
-    expect(res.placed).toBe(4);
-    expect(res.frames.length).toBe(4);
-    const big = arrangeFrames([1, 1, 1, 1], canvas, opts({ template: 'big-top' }));
-    expect(big.placed).toBe(3);
-    // fewer photos than cells: only those get frames
-    const few = arrangeFrames([1, 1], canvas, opts({ template: '3x3' }));
-    expect(few.placed).toBe(2);
-    expect(few.frames.length).toBe(2);
   });
 });
 
 describe('region offset', () => {
   it('frames are translated by region.x/y, everything else identical', () => {
-    for (const t of ['auto-rows', '2x2', 'big-left'] as Template[]) {
+    for (const t of ['auto-rows', 'grid-auto'] as Template[]) {
       for (const resizeFrame of [true, false]) {
         const a = arrangeFrames([1.5, 1, 0.7, 1.2], canvas, opts({ template: t, resizeFrame }));
         const b = arrangeFrames([1.5, 1, 0.7, 1.2], { ...canvas, x: -500, y: 1234 }, opts({ template: t, resizeFrame }));
@@ -230,18 +185,6 @@ describe('defaultPhotoFrame', () => {
 });
 
 describe('v4 helpers', () => {
-  const f = (x: number, y: number, w = 100, h = 80, rotation = 0): FrameRect => ({ x, y, w, h, rotation });
-  const allClear = (fs: FrameRect[]) => {
-    for (let i = 0; i < fs.length; i++)
-      for (let j = i + 1; j < fs.length; j++) expect(boxesOverlap(rotatedBounds(fs[i]), rotatedBounds(fs[j]))).toBe(false);
-  };
-  const centre = (fs: FrameRect[]) => {
-    const bs = fs.map(rotatedBounds);
-    const x0 = Math.min(...bs.map((b) => b.x)), x1 = Math.max(...bs.map((b) => b.x + b.w));
-    const y0 = Math.min(...bs.map((b) => b.y)), y1 = Math.max(...bs.map((b) => b.y + b.h));
-    return { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
-  };
-
   it('mulberry32 is deterministic and in [0,1)', () => {
     const a = mulberry32(1), b = mulberry32(1);
     const xs = Array.from({ length: 100 }, () => a());
@@ -250,46 +193,8 @@ describe('v4 helpers', () => {
     expect(mulberry32(2)()).not.toBe(xs[0]);
   });
 
-  it('pileFrames: deterministic, sizes kept, rotation within ±8°, centred near the original', () => {
-    const fs = [f(0, 0), f(500, 0), f(0, 500), f(500, 500), f(1000, 1000, 200, 100)];
-    const a = pileFrames(fs, mulberry32(3)), b = pileFrames(fs, mulberry32(3));
-    expect(a).toEqual(b);
-    a.forEach((p, i) => { expect(p.w).toBe(fs[i].w); expect(p.h).toBe(fs[i].h); expect(Math.abs(p.rotation)).toBeLessThanOrEqual(PILE_ROTATION); });
-    const c0 = centre(fs), c1 = centre(a);
-    expect(Math.hypot(c1.x - c0.x, c1.y - c0.y)).toBeLessThan(60);
-    expect(pileFrames([], mulberry32(1))).toEqual([]);
-  });
-
-  it('spreadFrames removes every overlap (incl. identical positions), keeps rotation, moves little', () => {
-    const fs = [f(0, 0), f(0, 0), f(0, 0), f(10, 5, 100, 80, 20), f(300, 300)];
-    const out = spreadFrames(fs);
-    allClear(out);
-    out.forEach((p, i) => expect(p.rotation).toBe(fs[i].rotation));
-    expect(out[4]).toEqual(fs[4]);   // a non-overlapping item does not move
-    const two = spreadFrames([f(0, 0), f(90, 0)]);   // 10 overlap in x → each moves ~5
-    expect(Math.abs(two[0].x + 5)).toBeLessThan(0.01);
-    expect(Math.abs(two[1].x - 95)).toBeLessThan(0.01);
-    expect(two[0].y).toBe(0);
-  });
-
-  it('packFrames: order kept in shelves, no overlaps, gap respected, union centre preserved', () => {
-    const fs = Array.from({ length: 9 }, (_, i) => f((i * 137) % 700, (i * 91) % 500, 100 + (i % 3) * 40, 80 + (i % 2) * 30, i === 4 ? 25 : 0));
-    const out = packFrames(fs, 20);
-    allClear(out);
-    const grow = (r: FrameRect) => { const b = rotatedBounds(r); return { x: b.x - 9.99, y: b.y - 9.99, w: b.w + 19.98, h: b.h + 19.98 }; };
-    for (let i = 0; i < out.length; i++)
-      for (let j = i + 1; j < out.length; j++) expect(boxesOverlap(grow(out[i]), grow(out[j]))).toBe(false);
-    const c0 = centre(fs), c1 = centre(out);
-    close(c0.x, c1.x, 1.01); close(c0.y, c1.y, 1.01);
-    out.forEach((o) => { expect(Number.isInteger(o.x)).toBe(true); expect(Number.isInteger(o.y)).toBe(true); });
-    expect(out[4].rotation).toBe(25);
-    // first item is top-left of the first shelf
-    const b0 = rotatedBounds(out[0]);
-    expect(out.every((o) => rotatedBounds(o).y >= b0.y - 1e-9)).toBe(true);
-    expect(out.every((o) => rotatedBounds(o).x >= b0.x - 1e-9)).toBe(true);
-  });
-
   it('gutterMove: gap constant, clamps at GUTTER_MIN_SIZE, `only`, no-op with one side empty', () => {
+    const f = (x: number, y: number, w = 100, h = 80, rotation = 0): FrameRect => ({ x, y, w, h, rotation });
     const fs = [f(0, 0, 100, 100), f(120, 0, 100, 100), f(0, 120, 100, 100), f(120, 120, 100, 100)];
     const r = gutterMove(fs, 'x', 110, 20, 30);
     expect(r.applied).toBe(30);
@@ -312,8 +217,13 @@ describe('integer geometry (awkward sizes)', () => {
   const region = { x: 13, y: -7, width: 2999, height: 2001 };
   const g = 23, m = 37;
   const left = region.x + m, right = region.x + region.width - m, top = region.y + m;
-  const all: Template[] = ['auto-rows', 'grid-auto', '1x2', '2x1', '1x3', '3x1', '2x2', '2x3', '3x2', '3x3', 'big-left', 'big-top'];
+  const all: Template[] = ['auto-rows', 'grid-auto'];
   const modes: [boolean, 'fill' | 'pad'][] = [[true, 'fill'], [false, 'fill'], [false, 'pad']];
+
+  function overlap(a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }, eps = 1e-6) {
+    return a.x + a.w - b.x > eps && b.x + b.w - a.x > eps && a.y + a.h - b.y > eps && b.y + b.h - a.y > eps;
+  }
+
   for (const t of all) {
     for (const [resizeFrame, fit] of modes) {
       it(`${t} (resizeFrame=${resizeFrame}, ${fit}): integer frames, exact gaps, spans the region`, () => {
@@ -324,23 +234,9 @@ describe('integer geometry (awkward sizes)', () => {
         expect(Number.isInteger(res.height)).toBe(true);
         if (!resizeFrame) expect(res.height).toBe(region.height);
         fs.forEach((f) => { expect(f.w).toBeGreaterThan(0); expect(f.h).toBeGreaterThan(0); });
-        for (let i = 0; i < fs.length; i++) for (let j = i + 1; j < fs.length; j++) expect(boxesOverlap(fs[i], fs[j])).toBe(false);
+        for (let i = 0; i < fs.length; i++) for (let j = i + 1; j < fs.length; j++) expect(overlap(fs[i], fs[j])).toBe(false);
         const bottom = region.y + res.height - m;
         const scaled = t === 'auto-rows' && fit === 'pad' && !resizeFrame;   // pad: block scaled down & centred
-        if (t === 'big-left') {
-          const [a, b, c] = fs;
-          expect([a.x, a.y, a.y + a.h]).toEqual([left, top, bottom]);
-          expect(b.x - (a.x + a.w)).toBe(g); expect(b.x + b.w).toBe(right); expect(c.x).toBe(b.x); expect(c.w).toBe(b.w);
-          expect(b.y).toBe(top); expect(c.y - (b.y + b.h)).toBe(g); expect(c.y + c.h).toBe(bottom);
-          return;
-        }
-        if (t === 'big-top') {
-          const [a, b, c] = fs;
-          expect([a.x, a.y, a.x + a.w]).toEqual([left, top, right]);
-          expect(b.y - (a.y + a.h)).toBe(g); expect(c.y).toBe(b.y); expect(b.y + b.h).toBe(bottom); expect(c.h).toBe(b.h);
-          expect(b.x).toBe(left); expect(c.x - (b.x + b.w)).toBe(g); expect(c.x + c.w).toBe(right);
-          return;
-        }
         const rows = rowsOf(fs);
         const G = scaled ? (rows.length > 1 ? rows[1][0].y - (rows[0][0].y + rows[0][0].h) : rows[0].length > 1 ? rows[0][1].x - (rows[0][0].x + rows[0][0].w) : 0) : g;
         rows.forEach((row) => {
@@ -383,27 +279,10 @@ describe('integer geometry (awkward sizes)', () => {
     for (let j = 1; j < r0.length; j++) expect(r0[j].x - (r0[j - 1].x + r0[j - 1].w)).toBe(11);
   });
 
-  it('defaultPhotoFrame, pile, spread are integer', () => {
+  it('defaultPhotoFrame is integer', () => {
     const d = defaultPhotoFrame(1.37, { x: 100.3, y: -50.7 }, 2);
     allInt([d]);
     expect(d.w).toBe(900); expect(d.h).toBe(657);
-    const fs = [0, 1, 2, 3, 4].map((i) => ({ x: i * 37, y: i * 11, w: 333, h: 211, rotation: i * 7 }));
-    const p = pileFrames(fs, mulberry32(5));
-    allInt(p);
-    p.forEach((f) => expect(f.rotation).toBe(Math.round(f.rotation * 10) / 10));
-    const sp = spreadFrames(fs);
-    allInt(sp);
-    for (let i = 0; i < sp.length; i++)
-      for (let j = i + 1; j < sp.length; j++) expect(boxesOverlap(rotatedBounds(sp[i]), rotatedBounds(sp[j]))).toBe(false);
-    const pk = packFrames(fs, 7);
-    allInt(pk);
-    for (let i = 0; i < pk.length; i++)
-      for (let j = i + 1; j < pk.length; j++) expect(boxesOverlap(rotatedBounds(pk[i]), rotatedBounds(pk[j]))).toBe(false);
-    // unrotated integer frames pack with exactly `gap` between neighbours on a shelf
-    const flat = packFrames([0, 1, 2].map((i) => ({ x: i * 10, y: 0, w: 101, h: 50, rotation: 0 })), 7);
-    allInt(flat);
-    const sorted = [...flat].sort((a, b) => a.y - b.y || a.x - b.x);
-    if (sorted[1].y === sorted[0].y) expect(sorted[1].x - (sorted[0].x + sorted[0].w)).toBe(7);
   });
 
   it('gutterMove rounds the delta to whole units; sub-unit deltas are a no-op', () => {

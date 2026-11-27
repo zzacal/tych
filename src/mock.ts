@@ -244,27 +244,6 @@ export let lastExport: { blob: Blob; width: number; height: number; name: string
 type BitmapSource = (path: string) => Promise<ImageBitmap>;
 const mockBitmap: BitmapSource = path => decode(fileFor(path));
 
-/** Frame background photo: cover = scale to cover the region, tile = repeat at tileSize doc units; optional blur. */
-function drawBackgroundImage(ctx: CanvasRenderingContext2D, bmp: ImageBitmap, bg: NonNullable<ExportRequest['backgroundImage']>, k: number, W: number, H: number) {
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, 0, W, H);
-  ctx.clip();
-  const blur = Math.max(0, bg.blur) * k;
-  if (blur > 0) ctx.filter = `blur(${blur / 2}px)`;     // blur = 2σ (like the shadow convention)
-  if (bg.mode === 'tile') {
-    const tw = Math.max(1, bg.tileSize * k), th = tw * bmp.height / bmp.width;
-    for (let y = 0; y < H; y += th) for (let x = 0; x < W; x += tw) ctx.drawImage(bmp, x, y, tw, th);
-  } else {
-    // overscan by the blur radius so edges don't fade in
-    const pad = blur * 1.5;
-    const s = Math.max((W + 2 * pad) / bmp.width, (H + 2 * pad) / bmp.height);
-    const w = bmp.width * s, h = bmp.height * s;
-    ctx.drawImage(bmp, (W - w) / 2, (H - h) / 2, w, h);
-  }
-  ctx.restore();
-}
-
 /** Render an export request with the 2D canvas (browser mock; also the Copy-as-PNG fallback in Tauri). */
 export async function renderRequest(req: ExportRequest, getBitmap: BitmapSource = mockBitmap, onProgress?: (done: number, total: number) => void): Promise<HTMLCanvasElement> {
   const k = req.longEdge / Math.max(req.docWidth, req.docHeight);
@@ -272,7 +251,7 @@ export async function renderRequest(req: ExportRequest, getBitmap: BitmapSource 
   const c = document.createElement('canvas');
   c.width = W; c.height = H;
   const ctx = c.getContext('2d')!;
-  // "transparent" (also "" / "none") keeps alpha for PNG/WebP; JPEG flattens onto white (like Rust).
+  // "transparent" (also "" / "none") keeps alpha for PNG; JPEG flattens onto white (like Rust).
   const transparent = ['transparent', '', 'none'].includes(req.background.trim().toLowerCase());
   if (!transparent || req.format === 'jpeg') {
     ctx.fillStyle = transparent ? '#ffffff' : req.background;
@@ -288,7 +267,6 @@ export async function renderRequest(req: ExportRequest, getBitmap: BitmapSource 
     return bmp;
   };
   try {
-    if (req.backgroundImage) drawBackgroundImage(ctx, await bitmap(req.backgroundImage.path), req.backgroundImage, k, W, H);
     for (let i = 0; i < total; i++) {
       const L = req.layers[i];
       if (L.kind === 'photo') drawPhoto(ctx, await bitmap(L.path), L, k);
@@ -323,7 +301,7 @@ export async function exportCollage(req: ExportRequest): Promise<ExportResult> {
   }
   const c = await renderRequest(req, mockBitmap, emit);
   const W = c.width, H = c.height;
-  const type = req.format === 'png' ? 'image/png' : req.format === 'webp' ? 'image/webp' : 'image/jpeg';
+  const type = req.format === 'png' ? 'image/png' : 'image/jpeg';
   const blob = await canvasToBlob(c, type, req.quality / 100);
   lastExport = { blob, width: W, height: H, name: baseName(req.outPath) };
   const a = document.createElement('a');

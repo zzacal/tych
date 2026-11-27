@@ -51,7 +51,7 @@ export interface BuildResult { layers: ExportLayer[]; skippedMissing: number; re
 
 /**
  * Visible items bottom → top: photos → ExportPhoto (missing files skipped),
- * text / shapes → rasterised at output scale → ExportRaster. Coordinates relative to the region origin.
+ * text → rasterised at output scale → ExportRaster. Coordinates relative to the region origin.
  */
 export async function buildLayers(
   p: Readonly<Project>, ctx: RenderCtx, onStep?: (done: number, total: number) => void, scope?: ExportScope,
@@ -89,15 +89,7 @@ export async function buildLayers(
   return { layers, skippedMissing, region, longEdge: o.longEdge };
 }
 
-/** Frame background photo for the request (only with a frame, not for scoped exports, not when missing). */
-export function backgroundImageFor(p: Readonly<Project>, scope?: ExportScope): ExportRequest['backgroundImage'] {
-  const bg = p.canvas.backgroundImage;
-  if (scope || !bg || !p.canvas.frame) return null;
-  const a = p.assets.find(x => x.id === bg.assetId);
-  if (!a || a.missing) return null;
-  return { path: a.path, mode: bg.mode, blur: bg.blur, tileSize: bg.tileSize };
-}
-
+/** Builds the ExportRequest sent to the backend (or the clipboard-PNG path). */
 export async function buildExportRequest(
   p: Readonly<Project>, ctx: RenderCtx, outPath: string, onStep?: (done: number, total: number) => void,
   opts: { scope?: ExportScope; toClipboard?: boolean } = {},
@@ -113,8 +105,6 @@ export async function buildExportRequest(
     outPath,
     layers,
   };
-  const bgi = backgroundImageFor(p, opts.scope);
-  if (bgi) req.backgroundImage = bgi;
   if (opts.toClipboard) req.toClipboard = true;
   return { skippedMissing, req };
 }

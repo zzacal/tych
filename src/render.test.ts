@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { adjustFilter, backgroundPlan, BG_MAX_EDGE, clampBorder, clampRadius, localImageAttrs, needsFilter, rasterBounds, shadowExtent, shadowTrickOffset, stackBlurRadius } from './render';
+import { adjustFilter, clampBorder, clampRadius, localImageAttrs, needsFilter, rasterBounds, shadowExtent, shadowTrickOffset } from './render';
 import { applyAdjustPixel, defaultAdjust, defaultShadow, photoPlacement, rotatedBounds } from './model';
 import type { Adjust } from './model';
 
@@ -161,32 +161,3 @@ describe('adjustFilter', () => {
   });
 });
 
-describe('background photo plan', () => {
-  it('stack blur radius has the gaussian variance r(r+2)/6 = sigma²', () => {
-    expect(stackBlurRadius(0)).toBe(0);
-    expect(stackBlurRadius(2)).toBe(4);
-    for (const s of [1, 3, 7.5, 20]) {
-      const r = stackBlurRadius(s);
-      expect(Math.abs(Math.sqrt(r * (r + 2) / 6) - s)).toBeLessThan(0.5);
-    }
-  });
-  it('caps the bitmap long edge and keeps the aspect', () => {
-    const p = backgroundPlan(30000, 15000, 0);
-    expect(Math.max(p.w, p.h)).toBe(BG_MAX_EDGE);
-    expect(p.h).toBe(BG_MAX_EDGE / 2);
-    expect(p.pad).toBe(0); expect(p.radius).toBe(0);
-  });
-  it('big blurs render at reduced resolution with sigma ≈ 2 px; doc-space sigma is blur/2', () => {
-    const p = backgroundPlan(3000, 2000, 40);
-    expect(p.sigma).toBeCloseTo(2, 9);
-    expect(p.sigma / p.res).toBeCloseTo(20, 9);        // sigma in doc units = blur / 2
-    expect(p.pad).toBe(6);                              // 3σ overscan
-    expect(p.w).toBe(Math.round(3000 * p.res));
-    expect(Math.max(p.w, p.h)).toBeLessThan(BG_MAX_EDGE);
-  });
-  it('small blurs keep full resolution', () => {
-    const p = backgroundPlan(2048, 1024, 2);           // sigma 1 doc = 1 px
-    expect(p.res).toBe(1);
-    expect(p.sigma).toBe(1); expect(p.pad).toBe(3); expect(p.radius).toBe(stackBlurRadius(1));
-  });
-});

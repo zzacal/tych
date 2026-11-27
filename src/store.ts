@@ -2,9 +2,8 @@
 // Module-level singleton, no DOM.
 //
 // v4 notes (decisions the contract left to the store):
-// - Geometry actions (setFrames, updateItem.frame, align, distribute, fillFrame, arrange, pile, straighten,
-//   spreadEvenly, pack, normalize, nudgeResize, sizeFrameToPhoto, setGroup/moveGutter frame writes) skip items with
-//   `lockPosition` (they stay selectable; style/crop/text/fit/lock edits still apply).
+// - Geometry actions (setFrames, updateItem.frame, align, distribute, fillFrame, arrange, straighten,
+//   sizeFrameToPhoto, setGroup/moveGutter frame writes) skip locked/hidden items (isFree/canMove).
 // - Group invariants are enforced after every undoable commit: a member whose frame changed through any action other
 //   than arrange/setGroup/moveGutter is detached (groupId = null); dangling ids are dropped; groups with < 2 members
 //   are dissolved (remaining member's groupId cleared). So remove()/removeAsset() clean groups too.
@@ -13,23 +12,22 @@
 //   project.arrange (+ opts.template) — except a re-used group with `order` given and no `template`, which keeps the
 //   group's own template/gap/margin/fit (Inspector "order" buttons). The group's radius = re-used group's radius, else
 //   the first member's style.radius (arrange itself never rewrites style.radius; setGroup({radius}) does).
-//   Order: 'current' = re-used group's order, else z-order; 'name' = asset name (numeric collation); 'date' =
-//   asset.takenAt (dated first, then by name); 'shuffle' = random permutation (differs from the current order when
-//   possible). Re-running 'name'/'date' on the same set right after the same order reverses it (memory per id-set,
-//   not undoable).
+//   Order: 'current' = re-used group's order, else z-order; 'name' = asset name (numeric collation), ascending;
+//   'date' = asset.takenAt (dated first, then by name), ascending; 'shuffle' = random permutation (differs from the
+//   current order when possible). 'name'/'date' always sort ascending — no reverse-on-repeat.
 // - setGroup re-runs the layout over the members in group order; members a grid template cannot hold keep their
 //   frames AND stay members. A group whose region matches the frame's x/y/w is laid out into the frame (resizeFrame
 //   honoured), otherwise at region x/y with region w and natural height.
 // - moveGutter(groupId, edge: { axis: 'x' | 'y'; at: number; ids?: string[] }, delta, opts = { onlyNeighbours:
 //   false }, coalesce?) → applied delta (number). axis 'x' = a vertical gutter line x = at (centre of the gap) moved
-//   horizontally; 'y' = horizontal gutter line y = at moved vertically. Members (not lockPosition/hidden) whose
-//   right/bottom edge ≈ at − gap/2 (±0.5) grow by delta, members whose left/top edge ≈ at + gap/2 move by delta and
-//   shrink by delta (gap constant). onlyNeighbours + edge.ids (the two members either side, any order) limits the move
-//   to those. delta is clamped so affected members keep >= 40 on that axis; photos stay 'cover' (crop covers by
-//   definition). The caller should add the returned delta to `at` for the next incremental call of the same drag.
-//   Coalesce key (true) ignores `at` so a drag is one undo step.
-// - pile/straighten/spreadEvenly/pack do NOT create groups (a group re-run needs a template); they detach members.
-//   null ids = every visible, unlocked, non-lockPosition photo (pile, pack) / item of any kind (straighten, spread).
+//   horizontally; 'y' = horizontal gutter line y = at moved vertically. Members (not hidden) whose right/bottom edge
+//   ≈ at − gap/2 (±0.5) grow by delta, members whose left/top edge ≈ at + gap/2 move by delta and shrink by delta
+//   (gap constant). onlyNeighbours + edge.ids (the two members either side, any order) limits the move to those.
+//   delta is clamped so affected members keep >= 40 on that axis; photos stay 'cover' (crop covers by definition).
+//   The caller should add the returned delta to `at` for the next incremental call of the same drag. Coalesce key
+//   (true) ignores `at` so a drag is one undo step.
+// - straighten does NOT create groups (a group re-run needs a template); it detaches members.
+//   null ids = every visible, unlocked item (any kind).
 // - duplicate() records a +60,+60 / 0° delta; recordDuplicateDelta(from, to) records to[0] − from[0] (centre offset
 //   and rotation). duplicateRepeat() duplicates the current selection (or the last copies when nothing is selected)
 //   with that delta, copies directly above their originals, and selects them. Falls back to +60,+60.
@@ -42,10 +40,10 @@
 //   distribute: integer gaps; when the free space does not divide evenly the remainder goes to the FIRST gaps
 //   (left→right / top→bottom), each 1 unit larger. moveGutter rounds the delta to whole units (a sub-unit delta → 0).
 import {
-  arrangeFrames, defaultPhotoFrame, gutterMove, intFrame, packFrames, pileFrames, ri, roundRotation, spreadFrames,
+  arrangeFrames, defaultPhotoFrame, gutterMove, intFrame, ri, roundRotation,
 } from './arrange';
 import {
-  ARRANGE_WIDTH, contentBounds, defaultAdjust, defaultCrop, defaultProject, defaultShape, defaultStyle, defaultText, normalizeProject,
+  ARRANGE_WIDTH, contentBounds, defaultAdjust, defaultCrop, defaultProject, defaultStyle, defaultText, normalizeProject,
   rotatedBounds,
 } from './model';
 import type {
@@ -75,7 +73,6 @@ const UNDO_CAP = 200;
 const COALESCE_MS = 800;
 const MIN_SIZE = 20;
 const STEP = 60;
-const TEMPLATES: Template[] = ['auto-rows', 'grid-auto', '1x2', '2x1', '1x3', '3x1', '2x2', '2x3', '3x2', '3x3', 'big-left', 'big-top'];
 
 const freshUI = (path: string | null = null): UIState =>
   ({ selection: [], cropItem: null, editingText: null, projectPath: path, dirty: false, message: null, editingFrame: false });
@@ -90,8 +87,6 @@ let nextItemId = 1;
 let nextGroupId = 1;
 let clipboard: Item[] = [];
 let pasteCount = 0;
-/** Last order used by arrange per (sorted) id set → reverse-on-repeat. Not undoable. */
-let lastOrder = new Map<string, { order: ArrangeOrder; desc: boolean }>();
 /** Last duplicate delta (centre offset + rotation) and the copies it produced. Not undoable. */
 let lastDup: { ids: string[]; dx: number; dy: number; drot: number } | null = null;
 const listeners = new Set<() => void>();
@@ -100,7 +95,7 @@ let now: () => number = () => Date.now();
 /** Test hook: inject a clock (pass undefined to restore Date.now). */
 export function __setNow(fn?: () => number): void { now = fn ?? (() => Date.now()); }
 let rand: () => number = Math.random;
-/** Test hook: inject the random source used by shuffle / pile (pass undefined to restore Math.random). */
+/** Test hook: inject the random source used by shuffle (pass undefined to restore Math.random). */
 export function __setRandom(fn?: () => number): void { rand = fn ?? Math.random; }
 
 export function getProject(): Readonly<Project> { return project; }
@@ -274,8 +269,8 @@ const assetAspect = (p: Project, assetId: string | undefined) => {
   return a && a.width > 0 && a.height > 0 ? a.width / a.height : 4 / 3;
 };
 const isFree = (it: Item) => !it.locked && !it.hidden;
-/** Eligible for geometry actions: visible, unlocked and not position-locked. */
-const canMove = (it: Item) => isFree(it) && !it.lockPosition;
+/** Eligible for geometry actions: visible and unlocked. */
+const canMove = isFree;
 /** Integer x/y/w/h (rotation to 0.1°), w/h >= MIN_SIZE. */
 const clampFrame = (f: FrameRect): FrameRect => { const r = intFrame(f); return { ...r, w: Math.max(MIN_SIZE, r.w), h: Math.max(MIN_SIZE, r.h) }; };
 const selectOnly = (ids: string[]) => (): Partial<UIState> => ({ selection: [...ids], cropItem: null, editingText: null });
@@ -283,7 +278,7 @@ const findItem = (p: Project, id: string) => p.items.find((x) => x.id === id);
 
 function photoItem(assetId: string, frame: FrameRect): Item {
   return {
-    id: newItemId(), kind: 'photo', frame, style: defaultStyle(), locked: false, lockPosition: false, groupId: null, hidden: false,
+    id: newItemId(), kind: 'photo', frame, style: defaultStyle(), locked: false, groupId: null, hidden: false,
     assetId, crop: defaultCrop(), fit: 'cover', adjust: defaultAdjust(),
   };
 }
@@ -321,7 +316,7 @@ interface LayoutSettings { template: Template; gap: number; margin: number; fit:
 type LayoutTarget = { frame: true } | { frame: false; x: number; y: number; w: number };
 
 /**
- * Lay out `items` (mutable, inside `p`; frames written unless lockPosition) in order. Returns #placed (the first
+ * Lay out `items` (mutable, inside `p`) in order. Returns #placed (the first
  * `placed` items got frames) and the region used. Into the frame: resizeFrame → the frame height follows.
  */
 function layoutInto(p: Project, items: Item[], s: LayoutSettings, target: LayoutTarget): { placed: number; region: LayoutGroup['region'] } {
@@ -329,7 +324,7 @@ function layoutInto(p: Project, items: Item[], s: LayoutSettings, target: Layout
   const f = p.canvas.frame;
   const opts = { template: s.template, gap: ri(s.gap), margin: ri(s.margin), fit: s.fit };
   const write = (frames: FrameRect[], placed: number) => {
-    for (let i = 0; i < placed; i++) if (!items[i].lockPosition) items[i].frame = intFrame(frames[i]);
+    for (let i = 0; i < placed; i++) items[i].frame = intFrame(frames[i]);
   };
   if (target.frame && f) {
     const resizeFrame = p.arrange.resizeFrame;
@@ -405,8 +400,7 @@ function shuffled<T>(xs: T[]): T[] {
 }
 
 function deepPatch(it: Item, patch: ItemPatch): void {
-  if (patch.lockPosition !== undefined) it.lockPosition = patch.lockPosition;
-  if (patch.frame && !it.lockPosition) it.frame = clampFrame({ ...it.frame, ...patch.frame });
+  if (patch.frame) it.frame = clampFrame({ ...it.frame, ...patch.frame });
   if (patch.style) {
     const { shadow, ...rest } = patch.style;
     it.style = { ...it.style, ...rest, shadow: { ...it.style.shadow, ...(shadow ?? {}) } };
@@ -414,7 +408,6 @@ function deepPatch(it: Item, patch: ItemPatch): void {
   if (patch.crop && it.crop) it.crop = { ...it.crop, ...patch.crop };
   if (patch.adjust && it.adjust) it.adjust = { ...it.adjust, ...patch.adjust };
   if (patch.text && it.text) it.text = { ...it.text, ...patch.text };
-  if (patch.shape && it.shape) it.shape = { ...it.shape, ...patch.shape };
   if (patch.fit !== undefined && it.kind === 'photo') it.fit = patch.fit;
   if (patch.locked !== undefined) it.locked = patch.locked;
   if (patch.hidden !== undefined) it.hidden = patch.hidden;
@@ -524,10 +517,10 @@ export const actions = {
     });
   },
 
-  /** Keep the centre and the frame's long side, set the aspect to the photo's; crop reset. Skips lockPosition. */
+  /** Keep the centre and the frame's long side, set the aspect to the photo's; crop reset. */
   sizeFrameToPhoto(id: string): void {
     const it = getItem(id);
-    if (!it || it.kind !== 'photo' || it.lockPosition) return;
+    if (!it || it.kind !== 'photo') return;
     commit((p) => {
       const t = findItem(p, id)!;
       const a = assetAspect(p, t.assetId), f = t.frame, L = Math.max(f.w, f.h);
@@ -550,7 +543,6 @@ export const actions = {
     commit((p) => {
       p.assets = p.assets.filter((a) => a.id !== assetId);
       p.items = p.items.filter((it) => it.assetId !== assetId);
-      if (p.canvas.backgroundImage?.assetId === assetId) p.canvas.backgroundImage = null;
     });
   },
 
@@ -558,37 +550,23 @@ export const actions = {
     const id = newItemId();
     commit((p) => {
       p.items.push({
-        id, kind: 'text', frame: centredFrame(p, 1200, 200, at), style: defaultStyle(), locked: false, lockPosition: false, groupId: null,
+        id, kind: 'text', frame: centredFrame(p, 1200, 200, at), style: defaultStyle(), locked: false, groupId: null,
         hidden: false, text: defaultText(),
       });
     }, undefined, () => ({ selection: [id], editingText: id, cropItem: null }));
     return id;
   },
 
-  addShape(type: 'rect' | 'ellipse', at?: { x: number; y: number }): string {
-    const id = newItemId();
-    commit((p) => {
-      p.items.push({
-        id, kind: 'shape', frame: centredFrame(p, 800, 600, at), style: defaultStyle(), locked: false, lockPosition: false, groupId: null,
-        hidden: false, shape: defaultShape(type),
-      });
-    }, undefined, selectOnly([id]));
-    return id;
-  },
-
   // ---------------------------------------------------------------- editing
-  /** Deep patch. A frame patch is ignored for lockPosition items (unless the same patch clears lockPosition). */
+  /** Deep patch. */
   updateItem(id: string, patch: ItemPatch, coalesce?: Coalesce): void {
-    const cur = getItem(id);
-    if (!cur) return;
-    const locked = patch.lockPosition ?? cur.lockPosition;
-    if (locked && patch.frame && Object.keys(patch).length === 1) return;
+    if (!getItem(id)) return;
     commit((p) => { deepPatch(findItem(p, id)!, patch); }, coalesceKey('updateItem', [id], keyPaths(patch), coalesce));
   },
 
-  /** Clamps w/h >= 20. lockPosition items are skipped. */
+  /** Clamps w/h >= 20. */
   setFrames(updates: { id: string; frame: Partial<FrameRect> }[], coalesce?: Coalesce): void {
-    const valid = updates.filter((u) => { const it = getItem(u.id); return !!it && !it.lockPosition; });
+    const valid = updates.filter((u) => !!getItem(u.id));
     if (!valid.length) return;
     const paths = valid.flatMap((u) => Object.keys(u.frame).map((k) => `frame.${k}`));
     commit((p) => {
@@ -597,14 +575,6 @@ export const actions = {
         it.frame = clampFrame({ ...it.frame, ...u.frame });
       }
     }, coalesceKey('setFrames', valid.map((u) => u.id), paths, coalesce));
-  },
-
-  /** Ctrl+arrows: w += dw, h += dh keeping the (unrotated) top-left; clamps >= 20; skips locked/hidden/lockPosition. */
-  nudgeResize(ids: string[], dw: number, dh: number, coalesce?: Coalesce): void {
-    const targets = inZOrder(project, ids, canMove);
-    if (!targets.length || (!dw && !dh)) return;
-    const frames = new Map(targets.map((it) => [it.id, clampFrame({ ...it.frame, w: it.frame.w + dw, h: it.frame.h + dh })]));
-    applyFrames(frames, coalesceKey('nudgeResize', targets.map((it) => it.id), ['frame.w', 'frame.h'], coalesce));
   },
 
   remove(ids: string[]): void {
@@ -723,11 +693,11 @@ export const actions = {
     applyFrames(frames);
   },
 
-  /** Item frame = canvas frame (rotation 0), sent to back. No-op without a frame or for lockPosition items. */
+  /** Item frame = canvas frame (rotation 0), sent to back. No-op without a frame. */
   fillFrame(id: string): void {
     const f = project.canvas.frame;
     const cur = getItem(id);
-    if (!cur || !f || cur.lockPosition) return;
+    if (!cur || !f) return;
     commit((p) => {
       const i = p.items.findIndex((x) => x.id === id);
       const [it] = p.items.splice(i, 1);
@@ -748,14 +718,9 @@ export const actions = {
     const base = reuse ? reuse.itemIds.map((id) => byId.get(id)!) : chosen;
     const order = opts.order ?? 'current';
     let ordered = [...base];
-    let desc = false;
     if (order === 'name' || order === 'date') {
-      const prev = lastOrder.get(setKey);
-      desc = !!prev && prev.order === order && !prev.desc;
       ordered.sort(order === 'name' ? byName(project) : byDate(project));
-      if (desc) ordered.reverse();
     } else if (order === 'shuffle') ordered = shuffled(base);
-    lastOrder.set(setKey, { order, desc });
     const orderIds = ordered.map((it) => it.id);
     const s: LayoutSettings = reuse && opts.order !== undefined && opts.template === undefined
       ? { template: reuse.template, gap: reuse.gap, margin: reuse.margin, fit: reuse.fit }
@@ -805,7 +770,7 @@ export const actions = {
   moveGutter(groupId: string, edge: GutterEdge, delta: number, opts: { onlyNeighbours: boolean } = { onlyNeighbours: false }, coalesce?: Coalesce): number {
     const g = getGroup(groupId);
     if (!g || !delta) return 0;
-    const members = g.itemIds.map((id) => getItem(id)).filter((it): it is Readonly<Item> => !!it && !it.lockPosition && !it.hidden);
+    const members = g.itemIds.map((id) => getItem(id)).filter((it): it is Readonly<Item> => !!it && !it.hidden);
     const only = opts.onlyNeighbours && edge.ids?.length
       ? members.map((it, i) => (edge.ids!.includes(it.id) ? i : -1)).filter((i) => i >= 0) : undefined;
     const res = gutterMove(members.map((it) => it.frame), edge.axis, edge.at, g.gap, delta, { only });
@@ -825,36 +790,10 @@ export const actions = {
     });
   },
 
-  /** Scatter around the current centre, ±8° rotation, ~30% overlap. Deterministic for an injected rand. */
-  pile(ids: string[] | null, random: () => number = rand): void {
-    const targets = targetsOf(project, ids, canMove, isPhoto);
-    if (!targets.length) return;
-    const out = pileFrames(targets.map((it) => it.frame), random);
-    applyFrames(new Map(targets.map((it, i) => [it.id, out[i]])));
-  },
-
   /** Rotation → 0 (about the centre). */
   straighten(ids: string[] | null): void {
     const targets = targetsOf(project, ids, canMove);
     applyFrames(new Map(targets.map((it) => [it.id, { ...it.frame, rotation: 0 }])));
-  },
-
-  /** Remove overlaps between the targets' rotated bounds with minimal movement; keeps rotation and size. */
-  spreadEvenly(ids: string[] | null): void {
-    const targets = targetsOf(project, ids, canMove);
-    if (targets.length < 2) return;
-    const out = spreadFrames(targets.map((it) => it.frame));
-    applyFrames(new Map(targets.map((it, i) => [it.id, out[i]])));
-  },
-
-  /** Shelf pack in reading order (centre y, then x) around the original union centre, arrange.gap apart. */
-  pack(ids: string[] | null): void {
-    const targets = targetsOf(project, ids, canMove, isPhoto);
-    if (!targets.length) return;
-    const c = (it: Item) => { const b = rotatedBounds(it.frame); return { x: b.x + b.w / 2, y: b.y + b.h / 2 }; };
-    const sorted = [...targets].sort((a, b) => c(a).y - c(b).y || c(a).x - c(b).x);
-    const out = packFrames(sorted.map((it) => it.frame), project.arrange.gap);
-    applyFrames(new Map(sorted.map((it, i) => [it.id, out[i]])));
   },
 
   /** Same height / width / area, from the first id or the average; keeps each centre and aspect. */
@@ -1001,12 +940,14 @@ export const actions = {
   /** normalizeProject + migration: photo items without a usable frame get auto-arranged. Clears history. */
   loadProject(raw: unknown, path: string): void {
     const src = (raw && typeof raw === 'object' ? structuredClone(raw) : {}) as Parameters<typeof normalizeProject>[0];
+    const shapesDropped = Array.isArray(src.items)
+      ? src.items.filter((it) => it && (it as { kind?: string }).kind === 'shape').length : 0;
     const p = normalizeProject(src);
-    // keep only known arrange keys / valid values (v1 files carried `mode` and other templates)
+    // keep only known arrange keys / valid values (v1 files carried `mode`; normalizeProject already validated template)
     const d = defaultProject();
     const a = p.arrange;
     p.arrange = {
-      template: TEMPLATES.includes(a.template) ? a.template : d.arrange.template,
+      template: a.template,
       gap: Number.isFinite(a.gap) ? ri(a.gap) : d.arrange.gap,
       margin: Number.isFinite(a.margin) ? ri(a.margin) : d.arrange.margin,
       fit: a.fit === 'pad' ? 'pad' : 'fill',
@@ -1031,10 +972,12 @@ export const actions = {
     for (const it of p.items) {
       if (it.frame.w > 0 && it.frame.h > 0) continue;
       if (it.kind === 'text') it.frame = centredFrame(p, 1200, 200);
-      if (it.kind === 'shape') it.frame = centredFrame(p, 800, 600);
     }
     cleanGroups(p);
     resetState(p, path);
+    if (shapesDropped > 0) {
+      ui = { ...ui, message: shapesDropped === 1 ? '1 shape from an older version was removed' : `${shapesDropped} shapes from an older version were removed` };
+    }
     emit();
   },
 
@@ -1050,7 +993,6 @@ function resetState(p: Project, path: string | null): void {
   undoStack = [];
   redoStack = [];
   lastEdit = null;
-  lastOrder = new Map();
   lastDup = null;
   nextAssetId = Math.max(nextAssetId, 1 + Math.max(0, ...p.assets.map((a) => idNum(a.id, 'a'))));
   nextItemId = Math.max(nextItemId, 1 + Math.max(0, ...p.items.map((it) => idNum(it.id, 'i'))));
