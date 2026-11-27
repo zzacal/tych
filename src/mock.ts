@@ -8,6 +8,18 @@ const files = new Map<string, File>();
 let counter = 0;
 const progressListeners = new Set<(done: number, total: number) => void>();
 
+/** Shared fallback font list (also what the mock reports as "installed" fonts). */
+export const FONTS = [
+  'Arial', 'Helvetica', 'Georgia', 'Times New Roman', 'Courier New', 'Verdana', 'Tahoma', 'Trebuchet MS',
+  'Palatino', 'Garamond', 'Futura', 'Gill Sans', 'Impact', 'serif', 'sans-serif', 'monospace',
+];
+export async function listFonts(): Promise<string[]> { return [...FONTS]; }
+
+// ---------- export cancellation (mock stand-in for the Rust cancel flag) ----------
+let mockCancelled = false;
+/** Request cancellation of the export loop in progress (no-op if none). */
+export function cancelMockExport(): void { mockCancelled = true; }
+
 const IMAGE_EXT = /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i;
 export const isImageFile = (f: File) => f.type.startsWith('image/') || IMAGE_EXT.test(f.name);
 
@@ -268,6 +280,7 @@ export async function renderRequest(req: ExportRequest, getBitmap: BitmapSource 
   };
   try {
     for (let i = 0; i < total; i++) {
+      if (mockCancelled) throw new Error('Export cancelled');
       const L = req.layers[i];
       if (L.kind === 'photo') drawPhoto(ctx, await bitmap(L.path), L, k);
       else drawRaster(ctx, await decodeBase64Png(L.pngBase64), L, k);
@@ -276,6 +289,7 @@ export async function renderRequest(req: ExportRequest, getBitmap: BitmapSource 
   } finally {
     bitmaps.forEach(b => b.close());
   }
+  if (mockCancelled) throw new Error('Export cancelled');   // check again before "encoding", like the Rust worker
   return c;
 }
 
@@ -289,6 +303,7 @@ export async function writePngToClipboard(png: Blob | Promise<Blob>): Promise<vo
 }
 
 export async function exportCollage(req: ExportRequest): Promise<ExportResult> {
+  mockCancelled = false;   // clears the cancel flag when a new export starts, like the Rust worker
   const emit = (done: number, total: number) => progressListeners.forEach(cb => cb(done, total));
   if (req.toClipboard) {
     // Start the clipboard write synchronously (keeps the user activation) with a pending blob.

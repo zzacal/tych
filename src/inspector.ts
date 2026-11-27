@@ -9,11 +9,13 @@ import {
   type AlignOp, type ExportFormat, type FitMode, type Item, type ItemPatch, type LayoutGroup, type PhotoFit, type Template, type ZOp,
 } from './model';
 import { TEMPLATES } from './toolbar';
-import { getSizeSpec, outputSize, setSizeSpec } from './exporter';
+import { getSizeSpec, outputSize, saveExportDefaults, setSizeSpec } from './exporter';
 import {
   FRAME_PRESETS, describeSize, matchPreset, parseSizeSpec, presetRatio, presetSizeSpec, reshapeKeepArea, resolveSizeSpec,
   type FramePreset, type Orientation,
 } from './exportsize';
+import * as api from './api';
+import { FONTS } from './mock';
 
 export interface InspectorHandlers {
   arrange(): void;
@@ -29,11 +31,6 @@ const CROP_ASPECTS: [string, number, string][] = [
   ['free', 0, 'Free'], ['1:1', 1, '1:1'], ['4:5', 4 / 5, '4:5'], ['3:2', 3 / 2, '3:2'], ['4:3', 4 / 3, '4:3'], ['16:9', 16 / 9, '16:9'], ['circle', 1, 'Circle'],
 ];
 const SIZE_SUGGESTIONS = ['1080', '2048', '3000', '4800', '6000', '1x', '2x', '1080w', '1920w', '1080h', '10in@300', '8x10in@300', '25cm@300'];
-
-export const FONTS = [
-  'Arial', 'Helvetica', 'Georgia', 'Times New Roman', 'Courier New', 'Verdana', 'Tahoma', 'Trebuchet MS',
-  'Palatino', 'Garamond', 'Futura', 'Gill Sans', 'Impact', 'serif', 'sans-serif', 'monospace',
-];
 
 type Ctl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
@@ -309,6 +306,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     if ('error' in r) { render(); return; }
     if (r.longEdge !== p0().export.longEdge) actions.setExport({ longEdge: r.longEdge }); else render();
     if (document.activeElement !== sizeInp) sizeInp.value = raw;
+    saveExportDefaults({ sizeSpec: raw, longEdge: p0().export.longEdge, format: p0().export.format, quality: p0().export.quality });
   }
   sizeInp.addEventListener('input', () => setExportSpec(sizeInp.value));
   sizeInp.addEventListener('keydown', e => { if (e.key === 'Enter') { setExportSpec(sizeInp.value); sizeInp.blur(); } });
@@ -328,8 +326,15 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     sizeOut.textContent = scope ? `${full}\n${line(outputSize(p, scope), 'Selection')}` : full;
     sizeOut.classList.toggle('missing', 'error' in spec || /Too large|at least/.test(sizeOut.textContent));
   });
-  row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG']], () => p0().export.format, v => actions.setExport({ format: v as ExportFormat })));
-  const qRow = row(secExport, 'Quality', num({ min: 1, max: 100, digits: 0 }, () => p0().export.quality, v => actions.setExport({ quality: Math.round(v) })));
+  row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG']], () => p0().export.format, v => {
+    actions.setExport({ format: v as ExportFormat });
+    saveExportDefaults({ sizeSpec: getSizeSpec(p0()), longEdge: p0().export.longEdge, format: v as ExportFormat, quality: p0().export.quality });
+  }));
+  const qRow = row(secExport, 'Quality', num({ min: 1, max: 100, digits: 0 }, () => p0().export.quality, v => {
+    const quality = Math.round(v);
+    actions.setExport({ quality });
+    saveExportDefaults({ sizeSpec: getSizeSpec(p0()), longEdge: p0().export.longEdge, format: p0().export.format, quality });
+  }));
   const btnExport = button('Export…', () => handlers.exportImage(), 'Export the frame (or everything when there is no frame) — Ctrl+E');
   const btnExportSel = button('Export selection', () => handlers.exportSelection(), 'Export only the selected items, cropped to their bounds (frame ignored) — Ctrl+Shift+E');
   const btnCopy = button('Copy as PNG', () => handlers.copyPng(), 'Copy the export (or the selection) to the clipboard as PNG — Ctrl+Shift+C');
@@ -505,6 +510,13 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const fontInp = h('input', { type: 'text', spellcheck: false });
   fontInp.setAttribute('list', listId);
   const dl = h('datalist', { id: listId }, ...FONTS.map(f => h('option', { value: f })));
+  // Replace the fallback list with the installed fonts (+ generic families) once, at startup.
+  void api.listFonts().then(list => {
+    if (!list?.length) return;
+    const names = [...new Set([...list, 'serif', 'sans-serif', 'monospace'])];
+    dl.textContent = '';
+    dl.append(...names.map(f => h('option', { value: f })));
+  }).catch(() => { /* keep the fallback FONTS list */ });
   fontInp.addEventListener('input', () => { const v = fontInp.value.trim(); if (v) patchAll('font', true, () => ({ text: { fontFamily: v } }), isText); });
   syncs.push(() => setVal(fontInp, tx()?.fontFamily ?? ''));
   row(secText, 'Font', fontInp, dl);

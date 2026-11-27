@@ -90,7 +90,8 @@ export async function copyImage(req: ExportRequest): Promise<{ width: number; he
   try {
     const x = await invoke<ExportResult>('export_collage', { req: r });
     return { width: x.width, height: x.height, via: 'native' };
-  } catch {
+  } catch (e) {
+    if (isCancelledError(e)) throw e;   // a cancellation must not fall back to the webview renderer
     let size = { w: 0, h: 0 };
     const png = mock.renderRequest(r, previewBitmap).then(c => { size = { w: c.width, h: c.height }; return mock.canvasToBlob(c); });
     await mock.writePngToClipboard(png);
@@ -119,3 +120,37 @@ async function viaNative<T>(cmd: string, args: Record<string, unknown>, fallback
 export const autosave = (data: AutosaveData) => viaNative<void>('autosave', { data }, () => mock.autosaveLocal(data));
 export const loadAutosave = () => viaNative<AutosaveData | null>('load_autosave', {}, () => mock.loadAutosaveLocal<AutosaveData>());
 export const clearAutosave = () => viaNative<void>('clear_autosave', {}, () => mock.clearAutosaveLocal());
+
+// ---------- cancel export / installed fonts / launch file (each feature-detected independently) ----------
+const isCancelledError = (e: unknown) => /Export cancelled/i.test(String((e as Error)?.message ?? e));
+
+let nativeCancelExport = isTauri;
+/** Request cancellation of the export in progress (no-op if none). Mock: stops its own render loop. */
+export async function cancelExport(): Promise<void> {
+  if (!isTauri) { mock.cancelMockExport(); return; }
+  if (!nativeCancelExport) return;
+  try { await invoke<void>('cancel_export'); } catch (e) { if (isMissingCommand(e)) nativeCancelExport = false; else throw e; }
+}
+
+let nativeListFonts = isTauri;
+/** Installed font family names. Falls back to the mock FONTS list on an older backend or in the browser. */
+export async function listFonts(): Promise<string[]> {
+  if (nativeListFonts) {
+    try { return await invoke<string[]>('list_fonts'); } catch (e) {
+      if (!isMissingCommand(e)) throw e;
+      nativeListFonts = false;
+    }
+  }
+  return mock.listFonts();
+}
+
+let nativeLaunchFile = isTauri;
+/** First CLI argument that is an existing .tych / .json project, else null. Browser mock: always null. */
+export async function launchFile(): Promise<string | null> {
+  if (!nativeLaunchFile) return null;
+  try { return await invoke<string | null>('launch_file'); } catch (e) {
+    if (!isMissingCommand(e)) throw e;
+    nativeLaunchFile = false;
+    return null;
+  }
+}

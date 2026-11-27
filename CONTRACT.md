@@ -488,6 +488,73 @@ Workers run at the same time in ONE working tree. While others are mid-edit, `ts
 not own: ignore those, never "fix" another owner's file, and say in your report what you expect the other owner to
 have done. Do not commit, stash, reset or checkout. Do not run `npm run tauri dev` or `npm run tauri build`.
 
+## v6 — Interaction fixes and desktop behaviour (adds to v5)
+
+Eight items the user picked. Build exactly these; nothing here may move, resize or re-order the user's photos on
+its own (the user explicitly rejected automatic re-layout). No new dependencies in the frontend.
+
+### Canvas
+- **Drag on top**: while a move drag is in progress (including Alt-drag duplicate and Ctrl-drag swap), the dragged
+  item(s) are DRAWN above every other item so they never slide underneath a neighbour. Multi-selection keeps its
+  relative order. On drop or cancel the nodes return to their real z-order. `Project.items` order is never changed by
+  this and it creates no undo entry.
+- **Crop dim**: while `UIState.cropItem` is set, a dim layer (black, ~55% opacity) covers the whole viewport above
+  every other item and below the photo being cropped and its ghost, so only that photo reads clearly. It disappears
+  when crop mode ends. Pointer behaviour is unchanged (click outside still applies and exits).
+
+### New Rust commands (names and shapes are fixed; shell codes against them)
+```
+cancel_export() -> ()            // request cancellation of the export_collage call in progress (no-op if none)
+list_fonts() -> string[]         // installed font FAMILY names, unique, sorted case-insensitively; no network
+launch_file() -> string | null   // first CLI argument that is an existing file ending in .tych or .json, else null
+```
+- `export_collage` clears the cancel flag when it starts, checks it between layers and before encoding/writing, and
+  on cancel returns the error string `Export cancelled` exactly, leaving no output file and the clipboard untouched.
+- `list_fonts`: a small pure-Rust font enumeration crate (e.g. `fontdb`) is fine; run it off the main thread.
+- File association: `bundle.fileAssociations` in `tauri.conf.json` registers the extension **`tych`** (name
+  "tych project"). `.tych.json` cannot be associated on Windows without taking over every `.json` file, so the
+  project extension becomes `.tych` (same JSON content). One process per launch; no single-instance plugin.
+- Capabilities: allow what the JS menu API (`@tauri-apps/api/menu`) and window close need.
+
+### Shell
+- **Project extension**: save dialog default `collage.tych`; filter extensions `['tych', 'json']`; a chosen name
+  without `.tych` / `.json` gets `.tych`. Old `.tych.json` files still open. Window-title base name strips `.tych`,
+  `.tych.json`, `.json`.
+- **Launch file**: at startup, if `api.launchFile()` returns a path, open it (same path as Open, without the
+  discard prompt), then run the existing recovery offer as today. Browser mock returns null.
+- **Menu bar** (`src/menu.ts`, Tauri only; the browser mock has none). Built with `@tauri-apps/api/menu`:
+  File: New, Open…, Open Recent ▸, Save, Save As…, Add Photos…, Export…, Export Selection, Copy as PNG, Exit.
+  Edit: Undo, Redo, Copy, Paste, Duplicate, Delete, Select All.
+  View: Fit, Actual Size (100%), Zoom In, Zoom Out, Fit Selection.
+  Every item calls the same function the toolbar button / shortcut already calls. Do NOT register accelerators:
+  keyboard shortcuts stay in the `keydown` handler in `main.ts` (they must fire once, and must not fire while
+  typing in a text field). Show the shortcut as a hint in the label (`"Undo\tCtrl+Z"` style on Windows). Exit goes
+  through the close guard. The toolbar stays as it is.
+- **Recent projects**: `localStorage['tych:recent']` = up to 8 paths, most recent first, updated on every
+  successful open and save. Shown under File ▸ Open Recent with a "Clear" entry (disabled placeholder when empty).
+  Choosing one behaves like Open (unsaved-changes prompt applies); a file that no longer exists gives an error
+  message and is removed from the list.
+- **Export defaults**: `localStorage['tych:exportDefaults']` = `{ sizeSpec, longEdge, format, quality }`, written
+  whenever the user changes an export setting. Applied at startup and on New project (not when opening a project,
+  which carries its own settings). Not undoable, does not mark the project dirty.
+- **Cancel export**: `api.cancelExport()` (mock: stops its own loop). While an export or Copy as PNG is running the
+  toolbar Export button reads "Cancel" and cancels it; the inspector export buttons stay disabled. A cancelled
+  export shows "Export cancelled" as a normal message, not an error.
+- **Installed fonts**: `api.listFonts()` (mock: the existing `FONTS` list) fills the Text section's font datalist
+  once at startup, followed by the generic families `serif`, `sans-serif`, `monospace`. On failure keep `FONTS`.
+
+### Ownership for this pass (edit ONLY your files)
+| Worker | Files |
+|---|---|
+| canvas | `src/canvas.ts`, `src/render.ts`, `src/render.test.ts`, `dev/**` |
+| shell | `src/main.ts`, `src/menu.ts` (new), `src/api.ts`, `src/mock.ts`, `src/platform.ts`, `src/inspector.ts`, `src/toolbar.ts`, `src/exporter.ts`, `src/layers.ts`, `src/tray.ts`, `src/styles.css`, `index.html`, `README.md` |
+| rust | `src-tauri/**` (including `tauri.conf.json`, `capabilities/`, `Cargo.toml`) |
+
+`src/model.ts`, `src/store.ts`, `src/arrange.ts`, `src/exportsize.ts`, `src/snapping.ts` and their tests have no owner
+in this pass: nobody edits them. If you believe one must change, stop and say so in your report.
+Same working-tree rules as v5: no commit / stash / reset / checkout, no `npm run tauri dev`, no `npm run tauri build`,
+no `make`.
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),

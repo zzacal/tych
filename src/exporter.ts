@@ -25,6 +25,26 @@ export function resolveFor(p: Readonly<Project>, region: { w: number; h: number 
   return { longEdge: p.export.longEdge, w: o.w, h: o.h, ppi: null };
 }
 
+// ----- remembered export defaults (localStorage; applied at startup and after New project only) -----
+const EXPORT_DEFAULTS_KEY = 'tych:exportDefaults';
+export interface ExportDefaults { sizeSpec: string; longEdge: number; format: Project['export']['format']; quality: number }
+
+/** Called whenever the user changes an export setting (size field, format, quality, or a frame preset's size). */
+export function saveExportDefaults(d: ExportDefaults): void {
+  try { localStorage.setItem(EXPORT_DEFAULTS_KEY, JSON.stringify(d)); } catch { /* storage full / disabled */ }
+}
+
+/** Remembered export defaults, or null when there are none / the stored value is malformed. */
+export function loadExportDefaults(): ExportDefaults | null {
+  try {
+    const raw = localStorage.getItem(EXPORT_DEFAULTS_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw) as Partial<ExportDefaults>;
+    if (typeof d.sizeSpec !== 'string' || typeof d.longEdge !== 'number' || typeof d.quality !== 'number' || (d.format !== 'png' && d.format !== 'jpeg')) return null;
+    return { sizeSpec: d.sizeSpec, longEdge: d.longEdge, format: d.format, quality: d.quality };
+  } catch { return null; }
+}
+
 export interface ExportScope { ids: string[] }
 
 /** Union of rotatedBounds of the visible scoped items. */

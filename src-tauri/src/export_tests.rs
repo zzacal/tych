@@ -3,6 +3,7 @@
 use super::*;
 use crate::imaging::tests::temp_dir;
 use image::{Rgb, RgbImage};
+use std::sync::atomic::AtomicBool;
 
 const RED: [u8; 3] = [255, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
@@ -1072,4 +1073,87 @@ fn request_deserializes_v4_fields() {
     )
     .unwrap();
     assert!(!r.to_clipboard);
+}
+
+#[test]
+fn cancel_before_start_leaves_no_file_and_exact_error() {
+    let dir = temp_dir("export_cancel_before");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let mut r = req(300.0, 100.0, 600, vec![cell(0.0, 0.0, 140.0, 100.0, &a, 0.5)]);
+    r.out_path = dir.join("out.png").to_string_lossy().into_owned();
+
+    let err = export_cancellable(&r, |_, _| {}, || true).unwrap_err();
+    assert_eq!(err, "Export cancelled");
+    assert!(!Path::new(&r.out_path).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_midway_leaves_no_file_and_exact_error() {
+    let dir = temp_dir("export_cancel_midway");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let b = solid(&dir, "blue.png", 30, 90, BLUE);
+    let mut r = req(
+        300.0,
+        100.0,
+        600,
+        vec![
+            cell(0.0, 0.0, 140.0, 100.0, &a, 0.5),
+            cell(160.0, 0.0, 140.0, 100.0, &b, 0.5),
+        ],
+    );
+    r.out_path = dir.join("out.png").to_string_lossy().into_owned();
+
+    // The cancel flag flips true once the first layer has finished (progress called with done>=1),
+    // modelling cancel_export() arriving mid-render; the second layer (or the encode step) must see it.
+    let flag = AtomicBool::new(false);
+    let progress = |done: usize, _total: usize| {
+        if done >= 1 {
+            flag.store(true, Ordering::SeqCst);
+        }
+    };
+    let is_cancelled = || flag.load(Ordering::SeqCst);
+
+    let err = export_cancellable(&r, progress, is_cancelled).unwrap_err();
+    assert_eq!(err, "Export cancelled");
+    assert!(!Path::new(&r.out_path).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_untouched_when_cancelled_before_touching_it() {
+    let dir = temp_dir("export_cancel_clipboard");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let mut r = req(300.0, 100.0, 600, vec![cell(0.0, 0.0, 140.0, 100.0, &a, 0.5)]);
+    r.out_path = String::new();
+    r.to_clipboard = true;
+
+    let err = export_with_cancellable(&r, |_, _| {}, |_| panic!("clipboard must not be used"), || {
+        true
+    })
+    .unwrap_err();
+    assert_eq!(err, "Export cancelled");
+}
+
+#[test]
+fn normal_export_after_a_cancelled_one_still_works() {
+    let dir = temp_dir("export_cancel_then_ok");
+    let a = solid(&dir, "red.png", 64, 48, RED);
+    let mut r = req(300.0, 100.0, 600, vec![cell(0.0, 0.0, 140.0, 100.0, &a, 0.5)]);
+    r.out_path = dir.join("cancelled.png").to_string_lossy().into_owned();
+
+    let err = export_cancellable(&r, |_, _| {}, || true).unwrap_err();
+    assert_eq!(err, "Export cancelled");
+    assert!(!Path::new(&r.out_path).exists());
+
+    // Same request, flag cleared (a fresh `is_cancelled` that always reports false, as
+    // `export_collage` gets after `cancel::clear()`): export succeeds and the file lands.
+    r.out_path = dir.join("ok.png").to_string_lossy().into_owned();
+    let res = export_cancellable(&r, |_, _| {}, || false).unwrap();
+    assert_eq!(res.path, r.out_path);
+    assert!(Path::new(&r.out_path).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

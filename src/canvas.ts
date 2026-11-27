@@ -174,6 +174,28 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     },
   });
   const frameBorder = new Konva.Rect({ x: 0, y: 0, stroke: 'rgba(0,0,0,0.3)', strokeWidth: 1, strokeScaleEnabled: false, listening: false, visible: false });
+  // crop mode: dim layer covering the whole viewport with a hole over the photo being cropped (its real frame,
+  // rotation included), so everything else reads dimmed while that photo stays clear. Above every item, below the
+  // crop ghost (v6 "crop dim").
+  const cropBox = { x: 0, y: 0, w: 1, h: 1, rotation: 0 };
+  const cropDim = new Konva.Shape({
+    listening: false,
+    visible: false,
+    sceneFunc: (c) => {
+      const g = c._context;
+      const B = 1e7;
+      g.save();
+      g.beginPath();
+      g.rect(-B, -B, 2 * B, 2 * B);
+      g.translate(cropBox.x + cropBox.w / 2, cropBox.y + cropBox.h / 2);
+      g.rotate((cropBox.rotation * Math.PI) / 180);
+      g.rect(-cropBox.w / 2, -cropBox.h / 2, cropBox.w, cropBox.h);
+      g.fillStyle = '#000000';
+      g.globalAlpha = 0.55;
+      g.fill('evenodd');
+      g.restore();
+    },
+  });
   // crop mode: the whole photo ghosted OUTSIDE its frame (evenodd clip = everything except the frame rect)
   const ghostSize = { w: 1, h: 1 };
   const cropGhost = new Konva.Group({
@@ -188,7 +210,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   });
   const ghostImg = new Konva.Image({ image: undefined, opacity: GHOST_OPACITY, listening: false });
   cropGhost.add(ghostImg);
-  docRoot.add(frameBg, itemsGroup, dim, frameBorder, cropGhost);
+  docRoot.add(frameBg, itemsGroup, dim, frameBorder, cropDim, cropGhost);
   docLayer.add(docRoot);
 
   // --- ui layer: doc-space overlays (guides, outlines, gutters) + screen-space ones (transformer, marquee)
@@ -400,6 +422,16 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
 
   const swappingId = () => (drag?.mode === 'move' && drag.special === 'swap' && drag.started ? drag.hit : null);
+  /**
+   * ids of the item(s) currently being drag-moved (plain move, or the copies of an Alt-drag duplicate) once the
+   * drag has actually started: drawn above every other item while dragging (v6 "drag on top"). Ctrl-drag swap is
+   * handled separately by swappingId()/moveToTop below — only the single dragged node needs to float there.
+   */
+  function draggedTopIds(): string[] {
+    if (!drag || drag.mode !== 'move' || !drag.started || drag.special === 'swap') return [];
+    if (drag.special === 'dup') return drag.dup ? drag.dup.to : [];
+    return drag.frames.map(f => f.id);
+  }
 
   function reconcile(items: readonly Item[], editingId: string | null) {
     const seen = new Set<string>();
@@ -426,6 +458,12 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       if (g.visible() !== show) g.visible(show);
     });
     if (swapping) nodes.get(swapping)?.moveToTop();
+    const topIds = draggedTopIds();
+    if (topIds.length) {
+      // keep their relative (real) order: walk items in that order, moving each dragged one to the top in turn
+      const top = new Set(topIds);
+      for (const it of items) if (top.has(it.id)) nodes.get(it.id)?.moveToTop();
+    }
   }
 
   function syncTransformer(items: readonly Item[]) {
@@ -517,6 +555,10 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     // crop outline hidden while dragging the crop
     if (crop && drag?.mode !== 'crop') placeOutline(cropOutline, crop.frame, true); else cropOutline.visible(false);
     syncCropGhost(crop);
+    if (crop && !crop.hidden) {
+      Object.assign(cropBox, { x: crop.frame.x, y: crop.frame.y, w: Math.max(1e-3, crop.frame.w), h: Math.max(1e-3, crop.frame.h), rotation: crop.frame.rotation || 0 });
+      cropDim.visible(true);
+    } else cropDim.visible(false);
 
     // Ctrl-drag swap: dashed outline of the target photo; external drop: (Alt) the photo under the pointer, else the
     // frame, else the visible workspace
@@ -987,6 +1029,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
   const onDocPointerDown = (e: PointerEvent) => { if (menu && !menu.contains(e.target as Node)) closeMenu(); };
   function onContextMenu(e: MouseEvent) {
+    if (onOverlay(e)) return;
     e.preventDefault();
     if (getUI().editingFrame || editor || drag) return;
     openMenu(e.clientX, e.clientY);
@@ -1069,8 +1112,11 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   function capture(id: number) { try { container.setPointerCapture(id); } catch { /* synthetic */ } }
   const gutterCursor = (g: Gutter) => (g.axis === 'x' ? 'col-resize' : 'row-resize');
 
+  /** Buttons and bars laid over the stage (Recenter, recovery bar) handle their own pointer events. */
+  const onOverlay = (e: Event) => e.target instanceof Node && !stage.content.contains(e.target);
+
   function onPointerDown(e: PointerEvent) {
-    if (drag) return;
+    if (drag || onOverlay(e)) return;
     closeMenu();
     altDown = e.altKey; shiftDown = e.shiftKey;
     const local = toLocal(e.clientX, e.clientY);
@@ -1314,6 +1360,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
 
   function onDblClick(e: MouseEvent) {
+    if (onOverlay(e)) return;
     const local = toLocal(e.clientX, e.clientY);
     if (getUI().editingFrame) {
       // double-click a frame anchor: corner = fit both axes to content, side = that axis

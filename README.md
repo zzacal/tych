@@ -17,7 +17,12 @@ What you can do:
 - Layers panel (reorder, hide, lock, groups), align / distribute / straighten / make the same, copy/paste, z-order
 - Frame background: colour or transparent
 - Export PNG / JPEG sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
-  Rendered from the original files (Rust). Save/open projects, undo/redo everything, crash recovery (autosave)
+  Rendered from the original files (Rust); cancel an export/copy in progress from the toolbar button.
+  Export size/format/quality are remembered across New projects (not when opening a project). Projects save
+  as `.tych` (old `.tych.json` files still open). File menu keeps up to 8 recent projects, and the OS can
+  launch tych directly on a project file. Save/open projects, undo/redo everything, crash recovery (autosave)
+- Native File / Edit / View menu bar (Tauri builds); text tool's font list is filled from the fonts installed
+  on the machine when available
 - Fast import: placeholders instantly, previews stream in (~0.2 s for eight 12–24 MP photos)
 
 Design & research: `result/` (tech stack, UI design, original prototype). Module contracts: `CONTRACT.md`.
@@ -36,7 +41,7 @@ npm run typecheck
 cd src-tauri && cargo test   # imaging, export, project io
 ```
 
-Release: `make` -> installers in `src-tauri/target/release/bundle/` (runs `scripts/dist.sh`, which wraps
+Release: `make installer` (or just `make`; `make install` also runs the installer) -> installers in `src-tauri/target/release/bundle/` (runs `scripts/dist.sh`, which wraps
 `npm run tauri build` and retries the Windows build blocks described below; progress detail goes to `build.log`).
 
 ### Windows without MSVC (this machine)
@@ -65,7 +70,7 @@ In dev builds `window.__tychDev = { store, actions, importPaths, api }` is avail
 
 ```
 src/            TypeScript UI: model.ts (types), arrange.ts (pure layout engine), store.ts (state + undo),
-                canvas.ts (Konva editor), main.ts/tray.ts/inspector.ts/toolbar.ts (shell),
+                canvas.ts (Konva editor), main.ts/tray.ts/inspector.ts/toolbar.ts/menu.ts (shell),
                 api.ts (Rust IPC) + mock.ts (browser backend), platform.ts (dialogs, drops)
 src-tauri/src/  imaging.rs (EXIF-aware probe + cached previews), export.rs (full-res render from originals),
                 project.rs (save/load with relative paths), lib.rs (commands)

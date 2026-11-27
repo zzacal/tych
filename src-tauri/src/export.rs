@@ -1069,6 +1069,24 @@ pub fn render<F>(req: &ExportRequest, progress: F) -> Result<RgbaImage, String>
 where
     F: Fn(usize, usize) + Sync,
 {
+    render_cancellable(req, progress, || false)
+}
+
+/// `render` with an injectable cancellation check, polled before starting and between every layer
+/// (the same points `progress` is called from). Returns `Err(cancel::CANCELLED_ERR)` as soon as it
+/// observes cancellation; no partial output is produced.
+pub fn render_cancellable<F, Cn>(
+    req: &ExportRequest,
+    progress: F,
+    is_cancelled: Cn,
+) -> Result<RgbaImage, String>
+where
+    F: Fn(usize, usize) + Sync,
+    Cn: Fn() -> bool + Sync,
+{
+    if is_cancelled() {
+        return Err(crate::cancel::CANCELLED_ERR.into());
+    }
     let (out_w, out_h, k) = output_size(req.doc_width, req.doc_height, req.long_edge)?;
     let background = parse_background(&req.background)?;
     let total = req.layers.len();
@@ -1080,6 +1098,9 @@ where
         .layers
         .par_iter()
         .map(|layer| {
+            if is_cancelled() {
+                return Err(crate::cancel::CANCELLED_ERR.to_string());
+            }
             let res = match layer {
                 ExportLayer::Photo(p) => {
                     let res = cache
@@ -1092,6 +1113,9 @@ where
             }?;
             let n = done.fetch_add(1, Ordering::SeqCst) + 1;
             progress(n, total);
+            if is_cancelled() {
+                return Err(crate::cancel::CANCELLED_ERR.to_string());
+            }
             Ok(res)
         })
         .collect::<Result<_, String>>()?;
@@ -1203,15 +1227,54 @@ where
     F: Fn(usize, usize) + Sync,
     C: FnOnce(&RgbaImage) -> Result<(), String>,
 {
+    export_with_cancellable(req, progress, clipboard, || false)
+}
+
+/// `export` with an injectable cancellation check (used by the real `export_collage` command,
+/// which passes `cancel::is_cancelled`). See `export_with_cancellable` for behaviour.
+pub fn export_cancellable<F, Cn>(
+    req: &ExportRequest,
+    progress: F,
+    is_cancelled: Cn,
+) -> Result<ExportResult, String>
+where
+    F: Fn(usize, usize) + Sync,
+    Cn: Fn() -> bool + Sync,
+{
+    export_with_cancellable(req, progress, copy_to_clipboard, is_cancelled)
+}
+
+/// `export_with` with an injectable cancellation check, polled by `render_cancellable` (before
+/// starting and between layers) and again here before encoding/writing the output file and before
+/// touching the clipboard. On cancellation returns `Err(cancel::CANCELLED_ERR)` exactly, writes no
+/// file (an already-started encode is never partially written: the check happens before it starts)
+/// and never touches the clipboard.
+pub fn export_with_cancellable<F, C, Cn>(
+    req: &ExportRequest,
+    progress: F,
+    clipboard: C,
+    is_cancelled: Cn,
+) -> Result<ExportResult, String>
+where
+    F: Fn(usize, usize) + Sync,
+    C: FnOnce(&RgbaImage) -> Result<(), String>,
+    Cn: Fn() -> bool + Sync,
+{
     let to_file = !req.out_path.trim().is_empty();
     if !to_file && !req.to_clipboard {
         return Err("No output path given".into());
     }
-    let img = render(req, progress)?;
+    let img = render_cancellable(req, progress, &is_cancelled)?;
     if to_file {
+        if is_cancelled() {
+            return Err(crate::cancel::CANCELLED_ERR.into());
+        }
         encode_to_file(&img, req.format, req.quality, Path::new(&req.out_path))?;
     }
     if req.to_clipboard {
+        if is_cancelled() {
+            return Err(crate::cancel::CANCELLED_ERR.into());
+        }
         clipboard(&img)?;
     }
     Ok(ExportResult {

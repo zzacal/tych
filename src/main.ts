@@ -8,11 +8,12 @@ import { createTray } from './tray';
 import { createLayers } from './layers';
 import { createInspector } from './inspector';
 import { createToolbar, TEMPLATES } from './toolbar';
-import { buildExportRequest, outputSize, setSizeSpec, type ExportScope } from './exporter';
+import * as menu from './menu';
+import { buildExportRequest, loadExportDefaults, outputSize, setSizeSpec, type ExportScope } from './exporter';
 import { contentBounds, type Asset, type Project } from './model';
 import {
   isTauri, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
-  askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, setWindowTitle,
+  askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, requestWindowClose, setWindowTitle,
 } from './platform';
 import * as mockModule from './mock';
 import { markMissingAssets, registerFiles } from './mock';
@@ -199,6 +200,29 @@ async function replacePhoto(itemId: string) {
   } catch (e) { message(`Replace failed: ${errText(e)}`, { error: true }); }
 }
 
+// ---------- recent projects ----------
+const RECENT_KEY = 'tych:recent';
+const RECENT_MAX = 8;
+function getRecent(): string[] {
+  try { const r = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]'); return Array.isArray(r) ? r.filter(x => typeof x === 'string') : []; }
+  catch { return []; }
+}
+function setRecent(list: string[]) {
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch { /* storage full / disabled */ }
+  void menu.updateRecentMenu(list);
+}
+function addRecent(path: string) { setRecent([path, ...getRecent().filter(p => p !== path)].slice(0, RECENT_MAX)); }
+function removeRecent(path: string) { setRecent(getRecent().filter(p => p !== path)); }
+function clearRecent() { setRecent([]); }
+
+// ---------- export defaults ----------
+/** Apply the remembered export defaults (startup / New project only — never when opening or recovering). */
+function applyExportDefaults() {
+  const d = loadExportDefaults();
+  if (d) { actions.setExport({ format: d.format, quality: d.quality, longEdge: d.longEdge }); setSizeSpec(d.sizeSpec); }
+  else setSizeSpec(null);
+}
+
 // ---------- project io ----------
 async function save(saveAs = false): Promise<boolean> {
   try {
@@ -208,6 +232,7 @@ async function save(saveAs = false): Promise<boolean> {
     await api.saveProject(path, getProject());
     actions.markSaved(path);
     afterSaveOrDiscard();
+    addRecent(path);
     message(`Saved ${path}`);
     return true;
   } catch (e) {
@@ -215,29 +240,38 @@ async function save(saveAs = false): Promise<boolean> {
     return false;
   }
 }
-async function openProject() {
+/** Shared by Open…, Open Recent and the launch-file path at startup. */
+async function loadProjectFile(path: string, opts: { discardPrompt: boolean }): Promise<void> {
   try {
-    if (isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and open another project?'))) return;
-    const path = await pickProjectOpen();
-    if (!path) return;
+    if (opts.discardPrompt && isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and open another project?'))) return;
     const p = await api.loadProject(path);
     actions.loadProject(p, path);
     setSizeSpec(null);
     afterSaveOrDiscard();
     prunePreviews();
+    addRecent(path);
     const missing = getProject().assets.filter(a => a.missing).length;
     if (missing) message(`Opened ${path} — ${plural(missing, 'photo')} not found (red outline; click in the tray to relink)`, { error: true });
     else message(`Opened ${path}`);
     requestAnimationFrame(() => canvas?.fitView());
   } catch (e) {
-    message(`Open failed: ${errText(e)}`, { error: true });
+    const msg = errText(e);
+    if (/not found|no such file|cannot find|os error 2\b/i.test(msg)) removeRecent(path);
+    message(`Open failed: ${msg}`, { error: true });
   }
 }
+async function openProject() {
+  if (isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and open another project?'))) return;
+  const path = await pickProjectOpen();
+  if (!path) return;
+  await loadProjectFile(path, { discardPrompt: false }); // already confirmed above
+}
+function openRecentProject(path: string) { void loadProjectFile(path, { discardPrompt: true }); }
 async function newProject() {
   try {
     if (isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and start a new project?'))) return;
     actions.newProject();
-    setSizeSpec(null);
+    applyExportDefaults();
     afterSaveOrDiscard();
     prunePreviews();
     message('New project');
@@ -249,6 +283,11 @@ async function newProject() {
 
 // ---------- export ----------
 let exporting = false;
+const isCancelMsg = (msg: string) => /Export cancelled/i.test(msg);
+function cancelExport() {
+  if (!exporting) return;
+  void api.cancelExport().catch(() => {});
+}
 const selectionScope = (): ExportScope | undefined => {
   const ids = getUI().selection.filter(id => { const it = getItem(id); return it && !it.hidden; });
   return ids.length ? { ids } : undefined;
@@ -275,7 +314,9 @@ async function exportImage(scope?: ExportScope) {
     const skip = skippedMissing ? ` (${plural(skippedMissing, 'missing photo')} left out)` : '';
     message(`Exported ${scope ? 'selection ' : ''}${r.width}×${r.height} px → ${r.path}${skip}`, { error: skippedMissing > 0 });
   } catch (e) {
-    message(`Export failed: ${errText(e)}`, { error: true });
+    const msg = errText(e);
+    if (isCancelMsg(msg)) message('Export cancelled');
+    else message(`Export failed: ${msg}`, { error: true });
   } finally {
     exporting = false; updateChrome();
   }
@@ -299,7 +340,9 @@ async function copyPng(scope = selectionScope()) {
     const skip = skippedMissing ? ` (${plural(skippedMissing, 'missing photo')} left out)` : '';
     message(`Copied ${scope ? 'selection ' : ''}${r.width}×${r.height} px PNG to the clipboard${skip}`, { error: skippedMissing > 0 });
   } catch (e) {
-    message(`Copy failed: ${errText(e)}`, { error: true });
+    const msg = errText(e);
+    if (isCancelMsg(msg)) message('Export cancelled');
+    else message(`Copy failed: ${msg}`, { error: true });
   } finally {
     exporting = false; updateChrome();
   }
@@ -337,6 +380,7 @@ const toolbar = createToolbar($('toolbar'), {
   open: () => void openProject(),
   save: () => void save(false),
   exportImage: () => void exportImage(),
+  cancelExport,
   undo, redo,
   arrange: arrangeNow,
   setTemplate: t => actions.setArrange({ template: t }),
@@ -410,7 +454,7 @@ async function offerRecovery() {
   stageEl.appendChild(bar);
 }
 
-const baseName = (path: string) => (path.split(/[\\/]/).pop() || path).replace(/\.tych\.json$|\.json$/i, '');
+const baseName = (path: string) => (path.split(/[\\/]/).pop() || path).replace(/\.tych\.json$|\.tych$|\.json$/i, '');
 
 function statusLine() {
   const p = getProject(), ui = getUI();
@@ -476,9 +520,44 @@ subscribe(() => {
   if (lastItemCount === 0 && n > 0) requestAnimationFrame(() => canvas?.fitView());
   lastItemCount = n;
 });
+applyExportDefaults();
 updateChrome();
 
 onFileDrop((paths, at) => void importPaths(paths, docPointFor(at)));
+
+// ---------- menu actions (same functions the toolbar / shortcuts call) ----------
+function copySelection() { const sel = getUI().selection; if (sel.length) actions.copy(sel.slice()); }
+function duplicateSelection() {
+  const sel = getUI().selection;
+  const again = actions.duplicateRepeat();
+  if (!again.length && sel.length) actions.duplicate(sel.slice());
+}
+function deleteSelection() { const sel = getUI().selection; if (sel.length) actions.remove(sel.slice()); }
+
+void menu.createAppMenu({
+  newProject: () => void newProject(),
+  openProject: () => void openProject(),
+  openRecent: openRecentProject,
+  clearRecent,
+  save: () => void save(false),
+  saveAs: () => void save(true),
+  addPhotos: () => void addPhotos(),
+  exportImage: () => void exportImage(),
+  exportSelection,
+  copyPng: () => void copyPng(),
+  exit: requestWindowClose,
+  undo, redo,
+  copySelection,
+  paste: () => actions.paste(),
+  duplicate: duplicateSelection,
+  deleteSelection,
+  selectAll: () => actions.selectAll(),
+  fitView: () => canvas?.fitView(),
+  zoom100: () => canvas?.zoomTo100(),
+  zoomIn: () => canvas?.zoomBy(1.25),
+  zoomOut: () => canvas?.zoomBy(1 / 1.25),
+  fitSelection,
+}, getRecent());
 
 // ---------- close guard ----------
 installCloseGuard(isDirty, async () => {
@@ -488,7 +567,16 @@ installCloseGuard(isDirty, async () => {
   return save(false);
 });
 setInterval(() => void autosaveTick(), AUTOSAVE_MS);
-void offerRecovery();
+
+// ---------- startup: open a file the OS launched us with (if any), then offer crash recovery ----------
+async function startup() {
+  try {
+    const path = await api.launchFile();
+    if (path) await loadProjectFile(path, { discardPrompt: false });
+  } catch { /* ignore — nothing was open yet to lose */ }
+  void offerRecovery();
+}
+void startup();
 
 // ---------- keyboard ----------
 function isTyping(t: EventTarget | null) {
@@ -537,13 +625,9 @@ window.addEventListener('keydown', e => {
     else if (k === 'z') undo();
     else if (k === 'y') redo();
     else if (k === 'a') actions.selectAll();
-    else if (k === 'c') { if (sel.length) actions.copy(sel.slice()); }
+    else if (k === 'c') copySelection();
     else if (k === 'v') actions.paste();
-    else if (k === 'd') {
-      // after an Alt-drag duplicate (or a previous Ctrl+D), repeat its offset + rotation; else plain duplicate
-      const again = actions.duplicateRepeat();
-      if (!again.length && sel.length) actions.duplicate(sel.slice());
-    }
+    else if (k === 'd') duplicateSelection();
     else if (k === 'g') arrangeNow();
     else if (k === '0') canvas?.fitView();
     else if (k === '1') canvas?.zoomTo100();
@@ -573,7 +657,7 @@ window.addEventListener('keydown', e => {
   }
   if ((e.key === 'Delete' || e.key === 'Backspace') && sel.length) {
     e.preventDefault();
-    actions.remove(sel.slice());
+    deleteSelection();
     return;
   }
   const step = e.shiftKey ? 50 : 10;

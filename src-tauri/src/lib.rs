@@ -1,6 +1,9 @@
 mod autosave;
+mod cancel;
 mod export;
+mod fonts;
 mod imaging;
+mod launch;
 mod project;
 
 // Tauri glue is excluded from `cfg(test)` builds: linking the webview/dialog stack into the unit
@@ -48,13 +51,38 @@ mod commands {
         app: tauri::AppHandle,
         req: crate::export::ExportRequest,
     ) -> Result<crate::export::ExportResult, String> {
+        crate::cancel::clear();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::export::export(&req, |done, total| {
-                let _ = app.emit("export-progress", crate::export::Progress { done, total });
-            })
+            crate::export::export_cancellable(
+                &req,
+                |done, total| {
+                    let _ = app.emit("export-progress", crate::export::Progress { done, total });
+                },
+                crate::cancel::is_cancelled,
+            )
         })
         .await
         .map_err(join_err)?
+    }
+
+    /// Request cancellation of the `export_collage` call currently in progress (no-op if none).
+    #[tauri::command]
+    pub fn cancel_export() {
+        crate::cancel::request();
+    }
+
+    /// Installed font FAMILY names: unique, sorted case-insensitively, no network.
+    #[tauri::command]
+    pub async fn list_fonts() -> Vec<String> {
+        tauri::async_runtime::spawn_blocking(crate::fonts::list_fonts)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// First CLI argument that is an existing `.tych`/`.json` file, else null.
+    #[tauri::command]
+    pub fn launch_file() -> Option<String> {
+        crate::launch::find_launch_file(std::env::args().skip(1))
     }
 
     #[tauri::command]
@@ -121,6 +149,9 @@ pub fn run() {
             commands::import_images,
             commands::get_preview,
             commands::export_collage,
+            commands::cancel_export,
+            commands::list_fonts,
+            commands::launch_file,
             commands::save_project,
             commands::load_project,
             commands::autosave,

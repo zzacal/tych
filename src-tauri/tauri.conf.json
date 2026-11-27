@@ -35,6 +35,14 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "fileAssociations": [
+      {
+        "ext": ["tych"],
+        "name": "tych project",
+        "description": "tych collage project",
+        "role": "Editor"
+      }
+    ],
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico"

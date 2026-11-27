@@ -9,7 +9,7 @@ import type { ExportFormat } from './model';
 export const isTauri: boolean = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff'];
-const PROJECT_FILTER = [{ name: 'tych project', extensions: ['tych.json', 'json'] }];
+const PROJECT_FILTER = [{ name: 'tych project', extensions: ['tych', 'json'] }];
 
 /** Browser: open a hidden <input type=file>, register chosen Files with the mock. */
 function browserPickFiles(multiple: boolean): Promise<File[]> {
@@ -51,14 +51,14 @@ export async function pickProjectOpen(): Promise<string | null> {
 
 export async function pickProjectSave(): Promise<string | null> {
   if (isTauri) {
-    const r = await save({ defaultPath: 'collage.tych.json', filters: PROJECT_FILTER });
+    const r = await save({ defaultPath: 'collage.tych', filters: PROJECT_FILTER });
     if (!r) return null;
-    return /\.json$/i.test(r) ? r : r + '.tych.json';
+    return /\.(tych|json)$/i.test(r) ? r : r + '.tych';
   }
-  const r = prompt('Save project as', 'collage.tych.json');
+  const r = prompt('Save project as', 'collage.tych');
   if (!r || !r.trim()) return null;
   const n = r.trim();
-  return /\.json$/i.test(n) ? n : n + '.tych.json';
+  return /\.(tych|json)$/i.test(n) ? n : n + '.tych';
 }
 
 const FORMAT_EXT: Record<ExportFormat, { ext: string; name: string; exts: string[] }> = {
@@ -123,6 +123,11 @@ export function installCloseGuard(isDirty: () => boolean, decide: () => Promise<
   window.addEventListener('beforeunload', e => {
     if (isDirty()) { e.preventDefault(); e.returnValue = ''; }
   });
+}
+
+/** Menu "Exit": request the window close exactly like clicking the OS close button (same guard via onCloseRequested). */
+export function requestWindowClose(): void {
+  if (isTauri) void getCurrentWindow().close();
 }
 
 /** Files dropped from the OS. `at` is the drop point in client (CSS) pixels when known. */

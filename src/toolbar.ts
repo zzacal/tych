@@ -7,7 +7,7 @@ export const TEMPLATES: [Template, string][] = [
 
 export interface ToolbarHandlers {
   newProject(): void; addPhotos(): void; addText(): void;
-  open(): void; save(): void; exportImage(): void;
+  open(): void; save(): void; exportImage(): void; cancelExport(): void;
   undo(): void; redo(): void;
   arrange(): void; setTemplate(t: Template): void;
   toggleFrame(): void;
@@ -49,7 +49,7 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
   const frame = btn('Frame', 'Edit the export frame (adds one around the content if there is none). Esc when done.', h.toggleFrame);
   group(frame);
   sep();
-  const exp = btn('Export', `Export image (${mod}E)`, h.exportImage);
+  const exp = btn('Export', `Export image (${mod}E)`, () => { if (exportingNow) h.cancelExport(); else h.exportImage(); });
   group(
     btn('Open', `Open project (${mod}O)`, h.open),
     btn('Save', `Save project (${mod}S, Save as: ${mod}Shift+S)`, h.save),
@@ -78,16 +78,19 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
     btn('+', 'Zoom in (+)', h.zoomIn),
   );
 
+  let exportingNow = false;
   return {
     update(s: ToolbarState) {
       undo.disabled = !s.canUndo;
       redo.disabled = !s.canRedo;
-      exp.disabled = !s.canExport || s.exporting;
+      exportingNow = s.exporting;
+      exp.disabled = s.exporting ? false : !s.canExport;
       frame.classList.toggle('on', s.editingFrame);
       frame.setAttribute('aria-pressed', String(s.editingFrame));
       frame.title = s.editingFrame ? 'Stop editing the frame (Esc)'
         : s.hasFrame ? 'Edit the export frame: drag to move, handles to resize' : 'Add an export frame around the content and edit it';
-      exp.textContent = s.exporting ? 'Exporting…' : 'Export';
+      exp.textContent = s.exporting ? 'Cancel' : 'Export';
+      exp.title = s.exporting ? 'Cancel the export in progress' : `Export image (${mod}E)`;
       arrange.disabled = !s.hasPhotos;
       arrange.title = `${s.arrangeLabel} (${mod}G)`;
       if (document.activeElement !== tpl && tpl.value !== s.template) tpl.value = s.template;
