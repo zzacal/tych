@@ -100,6 +100,25 @@ describe('gridLayout', () => {
     expect(off.title).toBeNull();
     expect(off.cells[0].h).toBeGreaterThan(on.cells[0].h);
   });
+  it('is identical for every month: same heading, first row, row height and font sizes', () => {
+    // 2027: February needs 4 rows (starts on a Monday), January 5, May 6
+    const rows = [2, 1, 5].map(m => monthGrid(2027, m, 1).rows);
+    expect(rows).toEqual([4, 5, 6]);
+    const [feb, jan, may] = [2, 1, 5].map(m => gridLayout(1000, 1500, monthGrid(2027, m, 1), true));
+    for (const l of [jan, may]) {
+      expect(l.title).toEqual(feb.title);
+      expect(l.dayNames.map(d => [d.x, d.y, d.w, d.h])).toEqual(feb.dayNames.map(d => [d.x, d.y, d.w, d.h]));
+      expect(l.rule).toEqual(feb.rule);
+      expect(l.headerFontSize).toBe(feb.headerFontSize);
+      expect(l.dateFontSize).toBe(feb.dateFontSize);
+      expect(l.cells[0].y).toBe(feb.cells[0].y);          // first week on the same line
+      expect(l.cells[0].h).toBe(feb.cells[0].h);          // same row height
+      expect(l.cells[0].w).toBe(feb.cells[0].w);
+    }
+    // a 6-row month still fits inside the item
+    const last = may.cells[may.cells.length - 1];
+    expect(last.y + last.h).toBeLessThanOrEqual(1500 + 1e-9);
+  });
   it('scales with the item', () => {
     const a = gridLayout(1000, 600, g, true), b = gridLayout(2000, 1200, g, true);
     expect(b.dateFontSize).toBeCloseTo(a.dateFontSize * 2, 6);

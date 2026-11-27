@@ -83,9 +83,15 @@ export interface GridLayout {
   cells: GridCell[];
 }
 
+/** Week rows every month is laid out for: the most a month can need (31 days starting on the last column). */
+export const GRID_ROWS = 6;
+
 /**
  * Where everything sits inside a w×h calendar item (local coordinates, 0,0 = top-left of the item).
  * Proportional to the item, so resizing a grid just rescales it.
+ * The layout is the SAME for every month: it always reserves GRID_ROWS week rows, so the heading, the weekday row,
+ * the first week, the row height and the font sizes are identical whether a month needs 4, 5 or 6 rows — months
+ * side by side line up, and a shorter month simply leaves its last row(s) empty.
  */
 export function gridLayout(w: number, h: number, grid: MonthGrid, showTitle: boolean): GridLayout {
   const pad = Math.min(w, h) * 0.06;
@@ -93,9 +99,9 @@ export function gridLayout(w: number, h: number, grid: MonthGrid, showTitle: boo
   const innerH = Math.max(1, h - 2 * pad);
   const titleH = showTitle ? innerH * 0.17 : 0;
   const below = Math.max(1, innerH - titleH);
-  // weekday row ≈ 70 % of a date row, then the date rows share what is left
-  const headerH = below / (grid.rows + 0.7) * 0.7;
-  const cellH = (below - headerH) / grid.rows;
+  // weekday row ≈ 70 % of a date row, then GRID_ROWS date rows share what is left (never grid.rows — see above)
+  const headerH = below / (GRID_ROWS + 0.7) * 0.7;
+  const cellH = (below - headerH) / GRID_ROWS;
   const cellW = innerW / 7;
   const gridY = pad + titleH + headerH;
   const cells: GridCell[] = [];
