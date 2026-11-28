@@ -9,12 +9,15 @@ import { createLayers } from './layers';
 import { createInspector } from './inspector';
 import { createToolbar, TEMPLATES } from './toolbar';
 import * as menu from './menu';
+import { toggleHelp } from './help';
+import { createSplitter } from './splitter';
+import type { MenuEntry } from './ctxmenu';
 import {
-  buildExportRequest, buildSheetRequest, loadExportDefaults, outputSize, setSizeSpec, sheetFileName,
+  buildExportRequest, buildSheetRequest, loadExportDefaults, outputSize, setSizeSpec, sheetFileName, sheetOutputSize,
   type ExportScope,
 } from './exporter';
 import { getStationery } from './stationery';
-import { contentBounds, type Asset, type Project } from './model';
+import { contentBounds, exportRegion, type Asset, type Project } from './model';
 import {
   isTauri, exportExt, pickImages, pickProjectOpen, pickProjectSave, pickExportPath, confirmDiscard, confirmAction,
   askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, requestWindowClose, setWindowTitle,
@@ -28,15 +31,48 @@ const stageEl = $('stage');
 const statusText = $('status-text');
 const statusMsg = $('status-msg');
 
-// ---------- transient status message ----------
+// ---------- feedback (v11) ----------
+// Results and progress text go to the status bar (a polite live region) and fade after a few seconds. Anything
+// that went wrong becomes a toast over the canvas edge that stays until it is dismissed, so it cannot be missed
+// by looking away for ten seconds. At most MAX_TOASTS are kept; a repeated error is shown once.
+const toastsEl = $('toasts');
+const MAX_TOASTS = 3;
+function toast(text: string) {
+  for (const t of [...toastsEl.children]) if ((t as HTMLElement).dataset.text === text) t.remove();
+  while (toastsEl.children.length >= MAX_TOASTS) toastsEl.firstElementChild!.remove();
+  const t = document.createElement('div');
+  t.className = 'toast';
+  t.dataset.text = text;
+  const span = document.createElement('span');
+  span.textContent = text;
+  const x = document.createElement('button');
+  x.type = 'button';
+  x.textContent = 'Dismiss';
+  x.addEventListener('click', () => t.remove());
+  t.append(span, x);
+  toastsEl.appendChild(t);
+}
 let msgTimer = 0;
 function message(text: string, opts: { error?: boolean; sticky?: boolean } = {}) {
   clearTimeout(msgTimer);
+  if (opts.error) { statusMsg.textContent = ''; statusMsg.title = ''; if (text) toast(text); return; }
   statusMsg.textContent = text;
-  statusMsg.classList.toggle('error', !!opts.error);
   statusMsg.title = text;
-  if (!opts.sticky && text) msgTimer = window.setTimeout(() => { statusMsg.textContent = ''; }, opts.error ? 10000 : 6000);
+  if (!opts.sticky && text) msgTimer = window.setTimeout(() => { statusMsg.textContent = ''; }, 6000);
 }
+
+// Export progress: a bar and the Cancel button in the status bar, shown only while an export / copy runs. Cancel
+// is NOT where Export is, so a second click on Export can never cancel the run it just started.
+const busyEl = $('status-busy');
+const progressEl = $('status-progress') as HTMLProgressElement;
+const cancelBtn = $('status-cancel') as HTMLButtonElement;
+/** done/total, or no arguments for "working, amount unknown". */
+function setProgress(done?: number, total?: number) {
+  if (done === undefined || !total) { progressEl.removeAttribute('value'); return; }
+  progressEl.max = total;
+  progressEl.value = Math.min(done, total);
+}
+const MOD_LABEL = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
@@ -181,7 +217,7 @@ async function removeAsset(assetId: string) {
   const a = getAsset(assetId);
   if (!a) return;
   const uses = getProject().items.filter(it => it.assetId === assetId).length;
-  if (uses && !(await confirmAction(`${a.name} is used ${uses === 1 ? 'once' : `${uses} times`} in the collage. Remove it from the tray and the collage?`, 'Remove'))) return;
+  if (uses && !(await confirmAction(`${a.name} is used ${uses === 1 ? 'once' : `${uses} times`} in the collage. Remove it from the Photos panel and the collage?`, 'Remove'))) return;
   actions.removeAsset(assetId);
   message(`Removed ${a.name}`);
 }
@@ -224,8 +260,25 @@ function clearRecent() { setRecent([]); }
 /** Apply the remembered export defaults (startup / New project only — never when opening or recovering). */
 function applyExportDefaults() {
   const d = loadExportDefaults();
-  if (d) { actions.setExport({ format: d.format, quality: d.quality, longEdge: d.longEdge }); setSizeSpec(d.sizeSpec); }
-  else setSizeSpec(null);
+  // v12: the export size is always a scale. Defaults remembered by an older version (a pixel or inch size, and
+  // the quality that went with it) are dropped in favour of scale 1 / the project default quality.
+  if (d && SCALE_SPEC.test(d.sizeSpec)) { actions.setExport({ format: d.format, quality: d.quality, longEdge: d.longEdge }); setSizeSpec(d.sizeSpec); }
+  else setSizeSpec('1x');
+}
+const SCALE_SPEC = /^\d*\.?\d+x$/;
+/** A project file stores a long edge in px, not a scale: recover the scale it amounts to for this project. */
+function scaleSpecFor(p: Readonly<Project>): string {
+  const r = p.sheets.length && !p.canvas.frame ? p.sheets[0] : exportRegion(p as Project);
+  if (!r) return '1x';
+  const k = p.export.longEdge / Math.max(r.w, r.h, 1);
+  return `${Math.min(8, Math.max(0.05, Math.round(k * 100) / 100))}x`;
+}
+/** Before saving: store the long edge the current scale gives, so the scale survives a later resize of the sheet. */
+function syncLongEdge() {
+  const p = getProject();
+  const o = p.sheets.length && !p.canvas.frame ? sheetOutputSize(p, p.sheets[0]) : outputSize(p);
+  const long = o ? Math.max(o.w, o.h) : 0;
+  if (long && long !== p.export.longEdge) actions.setExport({ longEdge: long });
 }
 
 // ---------- project io ----------
@@ -234,6 +287,7 @@ async function save(saveAs = false): Promise<boolean> {
     let path = saveAs ? null : getUI().projectPath;
     if (!path) path = await pickProjectSave();
     if (!path) return false;
+    syncLongEdge();
     await api.saveProject(path, getProject());
     actions.markSaved(path);
     afterSaveOrDiscard();
@@ -251,12 +305,12 @@ async function loadProjectFile(path: string, opts: { discardPrompt: boolean }): 
     if (opts.discardPrompt && isDirty() && !(await confirmDiscard('The current collage has unsaved changes. Discard them and open another project?'))) return;
     const p = await api.loadProject(path);
     actions.loadProject(p, path);
-    setSizeSpec(null);
+    setSizeSpec(scaleSpecFor(getProject()));
     afterSaveOrDiscard();
     prunePreviews();
     addRecent(path);
     const missing = getProject().assets.filter(a => a.missing).length;
-    if (missing) message(`Opened ${path} — ${plural(missing, 'photo')} not found (red outline; click in the tray to relink)`, { error: true });
+    if (missing) message(`Opened ${path} — ${plural(missing, 'photo')} not found (red outline; click in the Photos panel to relink)`, { error: true });
     else message(`Opened ${path}`);
     requestAnimationFrame(() => canvas?.fitView());
   } catch (e) {
@@ -291,7 +345,19 @@ let exporting = false;
 const isCancelMsg = (msg: string) => /Export cancelled/i.test(msg);
 function cancelExport() {
   if (!exporting) return;
+  cancelBtn.disabled = true;                 // one request is enough; re-enabled when the next export starts
+  message('Cancelling…', { sticky: true });
   void api.cancelExport().catch(() => {});
+}
+cancelBtn.title = 'Cancel the export in progress';
+cancelBtn.addEventListener('click', cancelExport);
+/** Enter / leave the exporting state: toolbar, progress bar and Cancel follow. */
+function setExporting(on: boolean) {
+  exporting = on;
+  busyEl.hidden = !on;
+  cancelBtn.disabled = false;
+  setProgress();
+  updateChrome();
 }
 const selectionScope = (): ExportScope | undefined => {
   const ids = getUI().selection.filter(id => { const it = getItem(id); return it && !it.hidden; });
@@ -309,7 +375,7 @@ async function exportImage(scope?: ExportScope) {
   try {
     const outPath = await pickExportPath(p.export.format);
     if (!outPath) return;
-    exporting = true; updateChrome();
+    setExporting(true);
     message('Exporting… preparing layers', { sticky: true });
     const { req, skippedMissing } = await buildExportRequest(getProject(), renderCtx, outPath,
       (d, t) => message(`Exporting… preparing text ${d}/${t}`, { sticky: true }), { scope });
@@ -323,7 +389,7 @@ async function exportImage(scope?: ExportScope) {
     if (isCancelMsg(msg)) message('Export cancelled');
     else message(`Export failed: ${msg}`, { error: true });
   } finally {
-    exporting = false; updateChrome();
+    setExporting(false);
   }
 }
 const exportSelection = () => {
@@ -351,7 +417,8 @@ async function exportSheets() {
   const dot = chosen.lastIndexOf('.');
   const stem = dot > cut ? chosen.slice(0, dot) : chosen;
   const total = p.sheets.length;
-  exporting = true; updateChrome();
+  setExporting(true);
+  sheetRun = true;
   let done = 0, skipped = 0, cancelled = false, failed = '';
   try {
     for (let i = 0; i < total; i++) {
@@ -359,6 +426,7 @@ async function exportSheets() {
       if (!sheet) break;
       const outPath = sheetFileName(stem, i, total, ext);
       message(`Exporting sheet ${i + 1}/${total} (${sheet.label})…`, { sticky: true });
+      setProgress(i, total);
       try {
         const { req, skippedMissing } = await buildSheetRequest(getProject(), renderCtx, sheet, outPath);
         skipped += skippedMissing;
@@ -372,7 +440,8 @@ async function exportSheets() {
       }
     }
   } finally {
-    exporting = false; updateChrome();
+    sheetRun = false;
+    setExporting(false);
   }
   const skip = skipped ? ` (${plural(skipped, 'missing photo')} left out)` : '';
   if (cancelled) message(`Export cancelled — ${plural(done, 'sheet')} written${skip}`);
@@ -380,11 +449,11 @@ async function exportSheets() {
   else message(`Exported ${plural(done, 'sheet')} → ${stem}-01.${ext} …${skip}`, { error: skipped > 0 });
 }
 
-/** Copy the export (or the selection when there is one) to the clipboard as PNG. */
+/** Copy the export (or the selection) to the clipboard as PNG. v12: no longer in the UI; kept for the dev / test hook. */
 async function copyPng(scope = selectionScope()) {
   if (exporting) return;
   if (!outputSize(getProject(), scope)) { message('Nothing to copy', { error: true }); return; }
-  exporting = true; updateChrome();
+  setExporting(true);
   try {
     message('Copying…', { sticky: true });
     const { req, skippedMissing } = await buildExportRequest(getProject(), renderCtx, '', undefined, { scope, toClipboard: true });
@@ -397,10 +466,18 @@ async function copyPng(scope = selectionScope()) {
     if (isCancelMsg(msg)) message('Export cancelled');
     else message(`Copy failed: ${msg}`, { error: true });
   } finally {
-    exporting = false; updateChrome();
+    setExporting(false);
   }
 }
-onExportProgress((done, total) => { if (exporting) message(`Exporting… ${done}/${total}`, { sticky: true }); });
+let sheetRun = false;      // sheet exports report per sheet (above); the per-layer ticks would make the bar jump back
+onExportProgress((done, total) => {
+  if (!exporting || sheetRun) return;
+  message(`Exporting… ${done}/${total}`, { sticky: true });
+  setProgress(done, total);
+});
+/** What the toolbar Export button and Ctrl+E do: a calendar without a sheet of the user's own exports its sheets. */
+const sheetsArePrimary = () => { const p = getProject(); return p.sheets.length > 0 && !p.canvas.frame; };
+function exportPrimary() { if (sheetsArePrimary()) void exportSheets(); else void exportImage(); }
 
 // ---------- arrange ----------
 function arrangeNow() {
@@ -432,8 +509,8 @@ const toolbar = createToolbar($('toolbar'), {
   toggleFrame,
   open: () => void openProject(),
   save: () => void save(false),
-  exportImage: () => void exportImage(),
-  cancelExport,
+  exportImage: exportPrimary,
+  help: toggleHelp,
   undo, redo,
   arrange: arrangeNow,
   setTemplate: t => actions.setArrange({ template: t }),
@@ -491,7 +568,7 @@ async function offerRecovery() {
     const p = structuredClone(d.project);
     if (!isTauri) markMissingAssets(p);
     actions.loadProject(p, d.projectPath ?? '');
-    setSizeSpec(null);
+    setSizeSpec(scaleSpecFor(getProject()));
     prunePreviews();
     hideRecoverBar();
     recoveredUnsaved = true;
@@ -516,10 +593,11 @@ function statusLine() {
   const parts = [
     plural(p.items.length, 'item'),
     ...(p.sheets.length ? [plural(p.sheets.length, 'sheet')] : []),
-    f ? `frame ${Math.round(f.w)}×${Math.round(f.h)}`
-      : o ? `no frame (export ${Math.round(o.region.w)}×${Math.round(o.region.h)})` : 'no frame',
+    ...(f ? [`${p.sheets.length ? 'custom sheet' : 'sheet'} ${Math.round(f.w)}×${Math.round(f.h)}`] : p.sheets.length ? [] : ['no sheet']),
   ];
-  if (o) parts.push(`output ${o.w}×${o.h} px`);
+  // what Export writes: the sheets of a calendar (unless the user added a sheet of their own), else the sheet / everything
+  if (sheetsArePrimary()) { const so = sheetOutputSize(p, p.sheets[0]); parts.push(`exports ${so.w}×${so.h} px per sheet`); }
+  else if (o) parts.push(`exports ${f ? '' : 'everything, '}${o.w}×${o.h} px`);
   const ps = previewStats();
   if (ps.pending) parts.push(`loading previews ${ps.ready}/${ps.ready + ps.pending}`);
   if (ui.selection.length) parts.push(`${ui.selection.length} selected`);
@@ -536,7 +614,9 @@ function updateChrome() {
     canUndo: canUndo(), canRedo: canRedo(),
     hasPhotos: p.items.some(it => it.kind === 'photo'), exporting,
     template: p.arrange.template, arrangeLabel: arrangeLabel(),
-    hasFrame: !!p.canvas.frame, editingFrame: ui.editingFrame, canExport: !!outputSize(p),
+    hasFrame: !!p.canvas.frame, editingFrame: ui.editingFrame, canExport: !!outputSize(p) || p.sheets.length > 0,
+    exportLabel: sheetsArePrimary() ? `Export ${plural(p.sheets.length, 'sheet')}, one file each`
+      : p.canvas.frame ? 'Export the sheet' : 'Export everything',
   });
   const name = ui.projectPath ? baseName(ui.projectPath) : 'Untitled';
   setWindowTitle(`${name}${isDirty() ? ' •' : ''} — tych`);
@@ -547,18 +627,57 @@ createLayers($('layers'), { hover: id => canvas?.setHoverHighlight(id) });
 createInspector($('inspector'), {
   arrange: arrangeNow, replacePhoto: id => void replacePhoto(id),
   exportImage: () => void exportImage(), exportSelection, exportSheets: () => void exportSheets(),
-  copyPng: () => void copyPng(),
 });
-canvas = createCanvas(stageEl, { ...renderCtx, requestImage });
+/** Shell entries of the canvas context menu (the canvas adds select / clipboard / order / lock itself). */
+function menuExtras(ids: string[], at: { x: number; y: number }): MenuEntry[] {
+  if (!ids.length) {
+    return [
+      { label: 'Add photos…', hint: MOD_LABEL + 'I', action: () => void addPhotos() },
+      { label: 'Add text here', hint: 'T', action: () => { actions.addText(at); } },
+      'sep',
+    ];
+  }
+  const one = ids.length === 1 ? getItem(ids[0]) : undefined;
+  const out: MenuEntry[] = [];
+  if (one?.kind === 'photo') out.push({ label: 'Replace photo…', action: () => void replacePhoto(one.id) });
+  out.push({ label: 'Export selection…', hint: MOD_LABEL + 'Shift+E', action: exportSelection });
+  return out;
+}
+canvas = createCanvas(stageEl, { ...renderCtx, requestImage, menuExtras });
+toolbar.setZoom(canvas.zoom());
+canvas.onZoomChange(z => toolbar.setZoom(z));
+
+// ---------- panel dividers ----------
+const mainEl = $('main'), leftEl = $('left'), trayEl = $('tray'), inspectorEl = $('inspector');
+const STAGE_MIN = 320;
+const rootStyle = document.documentElement.style;   // on the root: the toast stack (outside #main) follows the left panel too
+createSplitter({
+  el: $('split-left'), axis: 'x', sign: 1, key: 'left', label: 'Photos and Layers panel width', min: 160,
+  size: () => leftEl.getBoundingClientRect().width,
+  max: () => Math.min(480, mainEl.clientWidth - inspectorEl.getBoundingClientRect().width - STAGE_MIN),
+  apply: px => { if (px === null) rootStyle.removeProperty('--left-w'); else rootStyle.setProperty('--left-w', px + 'px'); },
+});
+createSplitter({
+  el: $('split-right'), axis: 'x', sign: -1, key: 'right', label: 'Inspector width', min: 220,
+  size: () => inspectorEl.getBoundingClientRect().width,
+  max: () => Math.min(520, mainEl.clientWidth - leftEl.getBoundingClientRect().width - STAGE_MIN),
+  apply: px => { if (px === null) rootStyle.removeProperty('--right-w'); else rootStyle.setProperty('--right-w', px + 'px'); },
+});
+createSplitter({
+  el: $('split-tray'), axis: 'y', sign: 1, key: 'tray', label: 'Photos panel height', min: 70,
+  size: () => trayEl.getBoundingClientRect().height,
+  max: () => leftEl.clientHeight - 100,
+  apply: px => { if (px === null) leftEl.style.removeProperty('--tray-h'); else leftEl.style.setProperty('--tray-h', px + 'px'); },
+});
 
 // ---------- Recenter button (content scrolled out of view) ----------
 const recenter = document.createElement('button');
 recenter.type = 'button';
 recenter.className = 'recenter';
 recenter.textContent = 'Recenter';
-recenter.title = `Bring the collage back into view (${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+'}0)`;
+recenter.title = `Bring the collage back into view (${MOD_LABEL}0)`;
 recenter.hidden = true;
-recenter.addEventListener('click', () => { fitAll(); recenter.blur(); });
+recenter.addEventListener('click', () => fitAll());
 stageEl.appendChild(recenter);
 canvas.onOffscreenChange(off => { recenter.hidden = !off; });
 function fitAll() { canvas?.fitAll(); }
@@ -604,11 +723,11 @@ void menu.createAppMenu({
   save: () => void save(false),
   saveAs: () => void save(true),
   addPhotos: () => void addPhotos(),
-  exportImage: () => void exportImage(),
+  exportImage: exportPrimary,
   exportSelection,
   exportSheets: () => void exportSheets(),
-  copyPng: () => void copyPng(),
   exit: requestWindowClose,
+  help: toggleHelp,
   undo, redo,
   copySelection,
   paste: () => actions.paste(),
@@ -664,10 +783,32 @@ function flipSelection(axis: 'flipX' | 'flipY') {
   for (const it of photos) actions.updateItem(it!.id, { adjust: { [axis]: !it!.adjust?.[axis] } }, key);
 }
 
+/** Focus is on a control that handles Enter / Space itself (a button, a list row, a menu entry). */
+function onWidget(t: EventTarget | null) {
+  const el = t as HTMLElement | null;
+  return !!el?.tagName && (el.tagName === 'BUTTON' || el.tagName === 'A' || el.hasAttribute('role'));
+}
+/** Focus is on a control the arrow keys adjust (slider, radio, dropdown): they must not nudge the selection too. */
+function arrowsAdjust(t: EventTarget | null) {
+  const el = t as HTMLInputElement | null;
+  return !!el?.tagName && (el.tagName === 'SELECT' || (el.tagName === 'INPUT' && (el.type === 'range' || el.type === 'radio')));
+}
+
+// A button clicked with the mouse gives the keyboard back to the canvas (Space pans, Enter applies a crop, and a
+// second Space must not press the button again). Activated from the keyboard (detail 0) it keeps the focus, so
+// Tab continues from where the user was. Buttons inside a dialog or menu are left alone.
+document.addEventListener('click', e => {
+  if (e.detail === 0) return;
+  const b = (e.target as HTMLElement | null)?.closest?.('button');
+  if (b && !b.closest('dialog, [role=menu]') && document.activeElement === b) b.blur();
+});
+
 window.addEventListener('keydown', e => {
+  if (document.querySelector('dialog[open]')) return;        // a modal sheet owns the keyboard
   const mod = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   const typing = isTyping(e.target);
+  if (!typing && !mod && !e.altKey && (e.key === '?' || e.key === 'F1')) { e.preventDefault(); toggleHelp(); return; }
   const sel = getUI().selection;
   if (mod && e.altKey && !typing && e.code === 'KeyG') {
     e.preventDefault();
@@ -681,9 +822,8 @@ window.addEventListener('keydown', e => {
     else if (k === 'o') void openProject();
     else if (k === 's') void save(e.shiftKey);
     else if (k === 'e' && e.shiftKey) exportSelection();
-    else if (k === 'e') void exportImage();
+    else if (k === 'e') exportPrimary();
     else if (typing) handled = false;                        // leave text-editing undo / copy / select-all to the field
-    else if (k === 'c' && e.shiftKey) void copyPng();
     else if (k === 'z' && e.shiftKey) redo();
     else if (k === 'z') undo();
     else if (k === 'y') redo();
@@ -711,7 +851,7 @@ window.addEventListener('keydown', e => {
     else if (ui.selection.length) actions.select([]);
     return;
   }
-  if (e.key === 'Enter' && ui.cropItem) { e.preventDefault(); actions.setCropItem(null); return; }
+  if (e.key === 'Enter' && ui.cropItem && !onWidget(e.target)) { e.preventDefault(); actions.setCropItem(null); return; }
   if (e.altKey) return;
   if (e.shiftKey && !mod) {
     if (e.code === 'KeyH') { e.preventDefault(); flipSelection('flipX'); return; }
@@ -725,7 +865,7 @@ window.addEventListener('keydown', e => {
   }
   const step = e.shiftKey ? 50 : 10;
   const arrows: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
-  if (arrows[e.key] && sel.length) { e.preventDefault(); nudge(...arrows[e.key]); return; }
+  if (arrows[e.key] && sel.length && !arrowsAdjust(e.target)) { e.preventDefault(); nudge(...arrows[e.key]); return; }
   if (k === 't' && !e.shiftKey) { e.preventDefault(); actions.addText(viewCenter()); return; }
   if (e.key === '+' || e.key === '=') canvas?.zoomBy(1.25);
   else if (e.key === '-') canvas?.zoomBy(1 / 1.25);

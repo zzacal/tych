@@ -6,10 +6,13 @@ import { actions, getProject, getUI } from './store';
 import { setAttr, setHidden, setText, setTitle, subscribeFrame } from './dom';
 import type { Item, LayoutGroup } from './model';
 import { MONTH_NAMES } from './stationery/calendar';
+import { onThumbChange, thumbUrlFor } from './tray';
 
 const DRAG_THRESHOLD = 4;
 
 const KIND_LABEL: Record<Item['kind'], string> = { photo: 'Photo', text: 'Text', calendar: 'Month' };
+/** Shown in the row's thumbnail box when there is no picture (text, calendar, photo still loading). */
+const KIND_GLYPH: Record<Item['kind'], string> = { photo: '', text: 'T', calendar: '31' };
 
 export interface LayersOptions {
   /** Hovered item id (null when the pointer leaves the row). */
@@ -32,7 +35,7 @@ export function itemName(it: Readonly<Item>, assetNames?: ReadonlyMap<string, st
   return line ? (line.length > 40 ? line.slice(0, 40) + '…' : line) : '(empty text)';
 }
 
-interface Row { el: HTMLDivElement; kind: HTMLSpanElement; name: HTMLSpanElement; eye: HTMLButtonElement; lock: HTMLButtonElement }
+interface Row { el: HTMLDivElement; kind: HTMLSpanElement; img: HTMLImageElement; name: HTMLSpanElement; eye: HTMLButtonElement; lock: HTMLButtonElement }
 interface GroupRow { el: HTMLDivElement; name: HTMLSpanElement; ungroup: HTMLButtonElement }
 
 /** Move one item to z-index `to` (0 = bottom) using only reorder ops. */
@@ -56,6 +59,7 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
   list.className = 'layer-list';
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-multiselectable', 'true');
+  list.setAttribute('aria-label', 'Layers, top first');
   const empty = document.createElement('div');
   empty.className = 'hint';
   empty.textContent = 'No items yet.';
@@ -68,6 +72,38 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
   let hovered: string | null = null;
   const setHover = (id: string | null) => { if (hovered !== id) { hovered = id; opts.hover?.(id); } };
   list.addEventListener('pointerleave', () => setHover(null));
+
+  // Keyboard (v11): the list is one tab stop. Up / Down move through the layers and select (Shift extends from
+  // the anchor), Home / End jump, Space toggles the row in the selection. Delete, Ctrl+D, Ctrl+] and the other
+  // shortcuts act on the selection as usual, so every item can be reached and edited without a pointer.
+  function focusRow(id: string) {
+    for (const [rid, r] of rows) r.el.tabIndex = rid === id ? 0 : -1;
+    const el = rows.get(id)?.el;
+    el?.focus({ preventScroll: true });
+    el?.scrollIntoView({ block: 'nearest' });
+  }
+  list.addEventListener('keydown', e => {
+    const row = (e.target as HTMLElement).closest<HTMLElement>('.layer[data-item-id]');
+    if (!row || e.target !== row || e.ctrlKey || e.metaKey || e.altKey) return;
+    const id = row.dataset.itemId!;
+    const i = order.indexOf(id);
+    let to = -1;
+    if (e.key === 'ArrowDown') to = Math.min(order.length - 1, i + 1);
+    else if (e.key === 'ArrowUp') to = Math.max(0, i - 1);
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = order.length - 1;
+    else if (e.key === ' ' || e.key === 'Enter') { actions.toggleSelect(id); anchor = id; }
+    else return;
+    e.preventDefault();
+    e.stopPropagation();     // arrows here walk the list; they do not nudge the selection
+    if (to < 0 || to === i) return;
+    const next = order[to];
+    if (e.shiftKey && anchor && order.includes(anchor)) {
+      const a = order.indexOf(anchor);
+      actions.select(order.slice(Math.min(a, to), Math.max(a, to) + 1));
+    } else { actions.select([next]); anchor = next; }
+    focusRow(next);
+  });
 
   function onRowClick(id: string, e: MouseEvent) {
     if (e.shiftKey && anchor && order.includes(anchor)) {
@@ -154,8 +190,13 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
     el.className = 'layer';
     el.setAttribute('role', 'option');
     el.dataset.itemId = id;
+    el.tabIndex = -1;
     const kind = document.createElement('span');
     kind.className = 'kind';
+    const img = document.createElement('img');
+    img.alt = '';
+    img.draggable = false;
+    img.hidden = true;
     const name = document.createElement('span');
     name.className = 'lname';
     const eye = textButton('eye'), lock = textButton('lock');
@@ -166,7 +207,7 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
     eye.addEventListener('click', () => toggle('hidden'));
     lock.addEventListener('click', () => toggle('locked'));
     el.append(kind, name, eye, lock);
-    const row: Row = { el, kind, name, eye, lock };
+    const row: Row = { el, kind, img, name, eye, lock };
     attachDrag(row, id);
     return row;
   }
@@ -230,10 +271,23 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
         const it = e.it, id = it.id;
         let r = rows.get(id);
         if (!r) { r = makeRow(id); rows.set(id, r); }
-        setText(r.kind, KIND_LABEL[it.kind]);
+        // thumbnail box: the photo itself, or a glyph for text / calendar (and for a photo still loading)
+        const url = it.kind === 'photo' ? thumbUrlFor(it.assetId) : undefined;
+        if (url) {
+          if (r.img.getAttribute('src') !== url) r.img.src = url;
+          if (r.img.parentElement !== r.kind) { r.kind.textContent = ''; r.kind.appendChild(r.img); }
+          setHidden(r.img, false);
+        } else {
+          if (r.img.parentElement === r.kind) r.img.remove();
+          setText(r.kind, KIND_GLYPH[it.kind]);
+        }
+        setTitle(r.kind, KIND_LABEL[it.kind]);
         const nm = itemName(it, assetNames);
         setText(r.name, nm);
         setTitle(r.name, nm);
+        setAttr(r.el, 'aria-label', `${KIND_LABEL[it.kind]}: ${nm}${it.hidden ? ', hidden' : ''}${it.locked ? ', locked' : ''}`);
+        setAttr(r.eye, 'aria-label', `${it.hidden ? 'Show' : 'Hide'} ${nm}`);
+        setAttr(r.lock, 'aria-label', `${it.locked ? 'Unlock' : 'Lock'} ${nm}`);
         setText(r.eye, it.hidden ? 'Show' : 'Hide');
         setTitle(r.eye, it.hidden ? 'Hidden — click to show' : 'Click to hide');
         setText(r.lock, it.locked ? 'Unlock' : 'Lock');
@@ -247,10 +301,20 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
       }
       if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
     });
+    // one tab stop: the focused row if any, else the first selected row, else the top one
+    const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('.layer[data-item-id]')?.dataset.itemId;
+    const stop = focused && liveItems.has(focused) ? focused : order.find(id => sel.has(id)) ?? order[0];
+    for (const [rid, r] of rows) { const t = rid === stop ? 0 : -1; if (r.el.tabIndex !== t) r.el.tabIndex = t; }
     setHidden(empty, order.length > 0);
     setText(title, order.length ? `Layers (${order.length})` : 'Layers');
   }
   subscribeFrame(render);
+  let thumbQueued = false;
+  onThumbChange(() => {                       // thumbnails stream in after import: one re-sync per frame
+    if (thumbQueued) return;
+    thumbQueued = true;
+    requestAnimationFrame(() => { thumbQueued = false; render(); });
+  });
   render();
   return { render };
 }

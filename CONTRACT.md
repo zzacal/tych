@@ -737,6 +737,87 @@ Rules the editor now relies on. Break one and the matching work counter in `npm 
   quality, JFIF density from `ppi`; an opaque image is encoded straight from the RGBA buffer. Files are a few
   percent larger than before at the same quality. Sides over 65535 px fall back to `image`'s encoder.
 
+## v11 — UX pass: feedback, keyboard, toolbar, menus, inspector, panels, wording (adds to v10)
+
+No model or file-format change. Store: one behaviour change (stationery placement). Everything else is shell.
+
+### Wording
+- The optional export area (`canvas.frame`, `setFrame`, `editingFrame`…) is called the **artboard** everywhere the
+  user can read it (toolbar, inspector, status bar, tooltips, help). "Frame" in the UI now only means the box a
+  photo sits in ("Size frame to photo", "Cover (fill frame)"). Identifiers in the model / store / canvas keep
+  their names; do not rename them.
+
+### Store (`src/store.ts`)
+- `applyStationery`: the plugin still builds at (0,0); the store translates the result. A rebuild keeps the
+  existing sheets' top-left. A first build that would overlap the user's items or artboard is placed to their
+  right (`STATIONERY_GAP`), tops aligned. User items and the artboard never move (v8 rule unchanged).
+
+### Feedback (`src/main.ts`, `index.html`)
+- `message(text)` → status bar (`#status-msg`, `role=status`), cleared after 6 s. `message(text, {error})` → a
+  toast in `#toasts` (`role=alert`, outside `#stage`) that stays until dismissed; max 3, a repeat replaces itself.
+- While an export / copy runs: `#status-busy` shows a `<progress>` (per layer; per sheet for sheet exports) and the
+  **Cancel** button. The toolbar Export button is disabled and reads "Exporting…" — it never turns into Cancel.
+- Toolbar Export / Ctrl+E / File > Export call `exportPrimary()`: sheets and no artboard → `exportSheets()`,
+  otherwise `exportImage()`.
+
+### Keyboard and accessibility
+- Focus is not taken off buttons in their handlers. One document-level click listener blurs a button after a
+  POINTER click (`detail > 0`) so Space / Enter go back to the canvas; keyboard activation keeps focus.
+- The canvas ignores Space / Enter while focus is on a button, link, `[role]` element or inside a dialog; the
+  shell's arrow-nudge ignores sliders, radios and selects; no shortcut fires while a `<dialog>` is open.
+- Layers: one tab stop (roving `tabindex`); Up / Down / Home / End select, Shift extends, Space toggles.
+- Tray: one tab stop; arrows move, Enter adds (relinks a missing file), Delete removes, Menu key opens the menu.
+- Every control is at least 24 px high (`--ctl-h`); `:focus-visible` ring everywhere; smallest text 11 px.
+
+### Context menus (`src/ctxmenu.ts`)
+- `openContextMenu(x, y, entries, onClose?)`: `role=menu`, arrow keys, submenus, Esc; keeps the
+  `data-tych-context-menu` / `data-menu` / `data-sub` / `data-item` attributes. Used by the canvas and the tray.
+- Canvas: Select layer (when something is covered), Copy, Paste, Duplicate, Delete, Crop / Edit text, shell extras
+  (`CanvasHost.menuExtras`: Replace photo…, Export selection…, Copy as PNG), order ×4, Lock, Hide. Empty space:
+  Paste, Select all, Add photos…, Add text here, Fit view.
+- Tray: right-click opens a menu (Add to canvas, Replace selected photo, Relink, Remove) — it no longer removes.
+
+### Toolbar (`src/toolbar.ts`)
+- Order: New Open Save | Add photos, Add text | Undo Redo | Arrange + template | Artboard — spacer — − zoom% + Fit |
+  ? | **Export** (`.primary`). The zoom readout shows `CanvasApi.zoom()` (kept current through `onZoomChange`) and
+  a click sets 100%.
+
+### Help (`src/help.ts`)
+- `toggleHelp()`: modal `<dialog>` listing every shortcut and mouse gesture. Opened by `?`, F1, the toolbar `?`
+  and Help > Keyboard Shortcuts. It documents; bindings stay in `main.ts` / `canvas.ts` and are unchanged
+  (Ctrl or Shift keeps ratio, Shift rotates freely, Ctrl+G arranges). Update the list when a binding changes.
+
+### Inspector (`src/inspector.ts`)
+- Sections collapse (legend button, `aria-expanded`); state per section title in `localStorage`
+  (`tych:inspector:sections`); Stationery is collapsed by default until the project has one.
+- X/Y and W/H share a row (`pair`). Export size: a preset `<select>` plus the free-form field (no datalist).
+- "Export N sheets…" exists once, in the Export section.
+
+### Panels (`src/splitter.ts`, `src/tray.ts`, `src/layers.ts`)
+- `createSplitter`: `role=separator` dividers for the left panel width, inspector width and tray height; drag,
+  arrow keys, double-click / Enter resets; sizes in `localStorage` (`tych:panel:*`), applied as `--left-w`,
+  `--right-w` (on `:root`) and `--tray-h`.
+- Tray: a used photo shows only its count badge (no accent border). `thumbUrlFor` / `onThumbChange` share the
+  thumbnails with the layers panel, whose rows show the photo (or `T` / `31`) instead of the kind word.
+
+## v12 — Sheet wording, export = Scale + Quality (adds to v11; supersedes v11 "Wording" and the v6 size field)
+
+- **Wording**: the optional export area (`canvas.frame`) is a **sheet** in the UI, the same word as a stationery
+  sheet (both are "an area that is exported"). "Artboard" (v11) is gone from the UI. With stationery sheets present
+  the user's own one reads "custom sheet" in the status bar. Identifiers are unchanged.
+- **Sheet section**: Ratio presets set the shape only (they no longer set an export size). The Orientation dropdown
+  is replaced by a `⇄` button between W and H (swap about the centre). Background is a radio group of swatches:
+  transparent (checkerboard), white, black, plus a colour picker; no checkbox. Hints are one short line or absent.
+- **Export section**: Scale slider (0.25–4, step 0.25, default 1) and Quality slider (1–100, default 100, disabled
+  for PNG), Format, and the output size in px as a read-only line. No size text field, presets or physical units
+  in the UI. Scale is stored as the size spec `"<n>x"` (`exporter.setSizeSpec`); `parseSizeSpec` still understands
+  the other forms but nothing in the UI produces them, so the v7 ppi tag is not reachable from the UI.
+- `main.ts`: `applyExportDefaults` ignores remembered defaults that are not a scale; `scaleSpecFor(project)` turns a
+  loaded project's `export.longEdge` into a scale; `save` first writes the long edge the current scale yields.
+- `model.ts`: default `export.quality` is 100.
+- **Copy as PNG** is removed from the inspector, context menu, File menu and shortcuts (Ctrl+Shift+C is free). The
+  function stays for the dev / test hook.
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),

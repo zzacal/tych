@@ -13,11 +13,19 @@
     <main id="main">
       <aside id="left">
         <section id="tray" aria-label="Photos"></section>
+        <div id="split-tray"></div>
         <section id="layers" aria-label="Layers"></section>
       </aside>
+      <div id="split-left"></div>
       <div id="stage"></div>
+      <div id="split-right"></div>
       <aside id="inspector" aria-label="Inspector"></aside>
     </main>
-    <footer id="status"><span id="status-text"></span><span id="status-msg"></span></footer>
+    <footer id="status">
+      <span id="status-text"></span>
+      <span id="status-busy" hidden><progress id="status-progress" aria-label="Export progress"></progress><button type="button" id="status-cancel">Cancel</button></span>
+      <span id="status-msg" role="status" aria-live="polite"></span>
+    </footer>
+    <div id="toasts" role="alert" aria-live="assertive"></div>
   </body>
 </html>

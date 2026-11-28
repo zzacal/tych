@@ -1326,6 +1326,14 @@ describe('stationery (v8)', () => {
     expect(grids().map((g) => g.calendar!.month)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(grids().every((g) => g.calendar!.year === 2026)).toBe(true);
     expect(frame(photo)).toEqual(before);                  // the user's photo never moves
+    // v11: the sheets are placed beside existing work instead of on top of it, and a rebuild keeps them there
+    const right = before.x + before.w;
+    expect(sheets().every((s) => s.x >= right)).toBe(true);
+    expect(grids().every((g) => g.frame.x >= right)).toBe(true);
+    const origin = { x: sheets()[0].x, y: sheets()[0].y };
+    actions.applyStationery('calendar-monthwise', { year: 2027, monthsPerSheet: 2 });
+    expect({ x: sheets()[0].x, y: sheets()[0].y }).toEqual(origin);
+    actions.applyStationery('calendar-monthwise', { year: 2026, monthsPerSheet: 1 });
     expect(getProject().items[getProject().items.length - 1].kind).toBe('calendar');  // grids on top
     expect(getProject().stationery).toMatchObject({ kind: 'calendar-monthwise' });
     expect(getUI().dirty).toBe(true);

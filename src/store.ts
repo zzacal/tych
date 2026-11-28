@@ -213,6 +213,26 @@ function commit(mutate: (p: Project) => boolean | void, coalesceKey?: string, ui
   return true;
 }
 
+/** Space left between existing work and stationery sheets placed beside it (doc units). */
+const STATIONERY_GAP = 240;
+/**
+ * Where a stationery build (made at 0,0) goes. Existing sheets: their top-left, so a rebuild does not jump.
+ * Otherwise (0,0), unless that would cover the user's items or own sheet (canvas.frame) — then right of them, tops aligned.
+ */
+function stationeryOrigin(p: Project, kept: Item[], built: Sheet[]): { x: number; y: number } {
+  if (p.sheets.length) return { x: Math.min(...p.sheets.map((s) => s.x)), y: Math.min(...p.sheets.map((s) => s.y)) };
+  if (!built.length) return { x: 0, y: 0 };
+  const boxes: CanvasFrame[] = kept.filter((it) => it.frame.w > 0 && it.frame.h > 0).map((it) => rotatedBounds(it.frame));
+  if (p.canvas.frame) boxes.push(p.canvas.frame);
+  if (!boxes.length) return { x: 0, y: 0 };
+  const x0 = Math.min(...boxes.map((b) => b.x)), y0 = Math.min(...boxes.map((b) => b.y));
+  const x1 = Math.max(...boxes.map((b) => b.x + b.w)), y1 = Math.max(...boxes.map((b) => b.y + b.h));
+  const sx0 = Math.min(...built.map((s) => s.x)), sy0 = Math.min(...built.map((s) => s.y));
+  const sx1 = Math.max(...built.map((s) => s.x + s.w)), sy1 = Math.max(...built.map((s) => s.y + s.h));
+  if (x1 <= sx0 || x0 >= sx1 || y1 <= sy0 || y0 >= sy1) return { x: 0, y: 0 };
+  return { x: ri(x1 + STATIONERY_GAP - sx0), y: ri(y0 - sy0) };
+}
+
 const isIntFrame = (f: FrameRect) =>
   Number.isInteger(f.x) && Number.isInteger(f.y) && Number.isInteger(f.w) && Number.isInteger(f.h) && f.rotation === roundRotation(f.rotation);
 /** Integer geometry invariant (defensive): round every item frame / the canvas frame that is still fractional. */
@@ -818,16 +838,28 @@ export const actions = {
     const fallback = project.stationery?.kind === kind ? project.stationery.options : undefined;
     const options = def.normalize(rawOptions ?? fallback);
     const owned = new Set(def.itemKinds);
-    let sheets = 0;
+    let sheets = 0, beside = false;
     commit((p) => {
       const built = def.build(options, { sheetId: newSheetId, itemId: newItemId });
-      p.items = [...p.items.filter((it) => !owned.has(it.kind)), ...built.items];
+      const kept = p.items.filter((it) => !owned.has(it.kind));
+      // v11: the plugin builds at (0,0). A rebuild stays where the sheets already are; a first build that would
+      // land on existing work is placed beside it instead (the user's items and own sheet never move).
+      const at = stationeryOrigin(p, kept, built.sheets);
+      beside = !p.sheets.length && (at.x !== 0 || at.y !== 0);
+      if (at.x || at.y) {
+        for (const s of built.sheets) {
+          s.x += at.x; s.y += at.y;
+          for (const a of s.areas ?? []) { a.x += at.x; a.y += at.y; }
+        }
+        for (const it of built.items) { it.frame.x += at.x; it.frame.y += at.y; }
+      }
+      p.items = [...kept, ...built.items];
       p.sheets = built.sheets;
       p.stationery = { kind, options: options as Record<string, unknown> };
       sheets = built.sheets.length;
     }, undefined, () => ({
       selection: [], cropItem: null, editingText: null, editingFrame: false,
-      message: `${def.label}: ${sheets} sheet${sheets === 1 ? '' : 's'} — drop photos into the empty half of each sheet`,
+      message: `${def.label}: ${sheets} sheet${sheets === 1 ? '' : 's'}${beside ? ' placed beside your collage' : ''} — drop photos into the empty half of each sheet`,
     }));
     return sheets;
   },

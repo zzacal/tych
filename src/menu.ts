@@ -6,10 +6,11 @@ import { isTauri } from './platform';
 export interface MenuHandlers {
   newProject(): void; openProject(): void; openRecent(path: string): void; clearRecent(): void;
   save(): void; saveAs(): void; addPhotos(): void;
-  exportImage(): void; exportSelection(): void; exportSheets(): void; copyPng(): void;
+  exportImage(): void; exportSelection(): void; exportSheets(): void;
   exit(): void;
   undo(): void; redo(): void; copySelection(): void; paste(): void; duplicate(): void; deleteSelection(): void; selectAll(): void;
   fitView(): void; zoom100(): void; zoomIn(): void; zoomOut(): void; fitSelection(): void;
+  help(): void;
 }
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -39,7 +40,7 @@ export async function updateRecentMenu(paths: string[]): Promise<void> {
   await recentSubmenu.append(await buildRecentItems(paths));
 }
 
-/** Build the File / Edit / View menu bar and install it as the app menu. No-op in the browser mock. */
+/** Build the File / Edit / View / Help menu bar and install it as the app menu. No-op in the browser mock. */
 export async function createAppMenu(handlers: MenuHandlers, recent: string[]): Promise<void> {
   if (!isTauri) return;
   handlersRef = handlers;
@@ -64,7 +65,6 @@ export async function createAppMenu(handlers: MenuHandlers, recent: string[]): P
       await mi('Export…', 'Ctrl+E', handlers.exportImage),
       await mi('Export Selection', 'Ctrl+Shift+E', handlers.exportSelection),
       await mi('Export Sheets…', '', handlers.exportSheets),
-      await mi('Copy as PNG', 'Ctrl+Shift+C', handlers.copyPng),
       await sep(),
       await mi('Exit', '', handlers.exit),
     ],
@@ -96,6 +96,11 @@ export async function createAppMenu(handlers: MenuHandlers, recent: string[]): P
     ],
   });
 
-  const menu = await Menu.new({ items: [fileMenu, editMenu, viewMenu] });
+  const helpMenu = await Submenu.new({
+    text: 'Help',
+    items: [await mi('Keyboard Shortcuts', 'F1', handlers.help)],
+  });
+
+  const menu = await Menu.new({ items: [fileMenu, editMenu, viewMenu, helpMenu] });
   await menu.setAsAppMenu();
 }

@@ -9,6 +9,7 @@ import { contentBounds, exportRegion, photoPlacement, rotatedBounds, sheetAt, sh
 import type { CanvasFrame, FrameRect, Item, LayoutGroup } from './model';
 import { actions, getItem, getProject, getUI, subscribe } from './store';
 import { buildItemNode, localImageAttrs, updateItemNode, type RenderCtx } from './render';
+import { openContextMenu, type MenuEntry, type OpenMenu } from './ctxmenu';
 import { measure, roundResize, roundRotation, snapMove, snapResize, spacing, type Guide, type SnapTargets } from './snapping';
 
 export interface CanvasApi {
@@ -31,6 +32,10 @@ export interface CanvasApi {
   isContentOffscreen(): boolean;
   /** Called whenever isContentOffscreen() changes. Returns an unsubscribe function. */
   onOffscreenChange(cb: (offscreen: boolean) => void): () => void;
+  /** View scale: 1 = one document unit per CSS pixel (the toolbar shows it as a percentage). */
+  zoom(): number;
+  /** Called whenever zoom() changes. Returns an unsubscribe function. */
+  onZoomChange(cb: (zoom: number) => void): () => void;
   destroy(): void;
 }
 
@@ -131,7 +136,16 @@ type Drag =
 
 interface Editor { id: string; ta: HTMLTextAreaElement }
 
-export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestImage(assetId: string): void }): CanvasApi {
+/** What the shell hands the canvas besides the render context. */
+export interface CanvasHost {
+  requestImage(assetId: string): void;
+  /** Extra context-menu entries from the shell (replace, export…) for the selected ids; `at` = click point (doc). */
+  menuExtras?(ids: string[], at: { x: number; y: number }): MenuEntry[];
+}
+
+const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+export function createCanvas(container: HTMLElement, ctx: RenderCtx & CanvasHost): CanvasApi {
   if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
   container.style.touchAction = 'none';
   container.style.userSelect = 'none';
@@ -304,9 +318,11 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   let gutterCache: { project: unknown; groupId: string; list: Gutter[] } | null = null;
   let destroyed = false;
   let trIds = '';
-  let menu: HTMLDivElement | null = null;
+  let menu: OpenMenu | null = null;
   let offscreen = false;
   const offscreenCbs = new Set<(v: boolean) => void>();
+  let reportedZoom = NaN;
+  const zoomCbs = new Set<(v: number) => void>();
 
   /** A pointer gesture (move / resize / rotate / frame edit / crop / gutter) is in progress. */
   const gestureActive = () => !!rs || (!!drag && drag.mode !== 'view');
@@ -705,6 +721,10 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       offscreen = off;
       for (const cb of [...offscreenCbs]) { try { cb(off); } catch (err) { console.error(err); } }
     }
+    if (view.scale !== reportedZoom) {
+      reportedZoom = view.scale;
+      for (const cb of [...zoomCbs]) { try { cb(reportedZoom); } catch (err) { console.error(err); } }
+    }
   }
 
   // ---------------- snapping (engine: src/snapping.ts) ----------------
@@ -1097,11 +1117,12 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (typeof got === 'number' && Number.isFinite(got)) d.applied += got;
   }
 
-  // ---------------- context menu ----------------
-  function closeMenu() { if (menu) { menu.remove(); menu = null; if (hoverId) { hoverId = null; schedule(); } } }
+  // ---------------- context menu (src/ctxmenu.ts: roles + keyboard) ----------------
+  function closeMenu() { menu?.close(); }
   function kindName(it: Item) {
     if (it.kind === 'photo') return ctx.getAsset(it.assetId ?? '')?.name ?? 'Photo';
-    return 'Text: ' + (it.text?.content.split('\n')[0] ?? '').slice(0, 24);
+    if (it.kind === 'text') return 'Text: ' + (it.text?.content.split('\n')[0] ?? '').slice(0, 24);
+    return 'Calendar';
   }
   function openMenu(clientX: number, clientY: number) {
     closeMenu();
@@ -1110,60 +1131,55 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const top = under.find(selectable);
     if (top && !getUI().selection.includes(top.id)) actions.select([top.id]);
     const sel = getUI().selection.filter(id => getItem(id));
-    const css = 'position:fixed;z-index:1000;min-width:170px;padding:4px 0;background:Canvas;color:CanvasText;'
-      + 'border:1px solid var(--line, #8884);border-radius:4px;box-shadow:0 4px 14px rgba(0,0,0,.25);font:13px system-ui,sans-serif;';
-    const m = document.createElement('div');
-    m.setAttribute('data-tych-context-menu', '');
-    m.style.cssText = css;
-    m.addEventListener('contextmenu', e => e.preventDefault());
-    const hl = (r: HTMLElement, on: boolean) => { r.style.background = on ? 'var(--sel, #2b7cff33)' : ''; };
-    const row = (text: string, enabled: boolean, onClick?: () => void, sub?: () => HTMLDivElement) => {
-      const r = document.createElement('div');
-      r.textContent = text;
-      r.setAttribute('data-menu', text.replace(/^✓ /, ''));
-      r.style.cssText = `padding:4px 14px;white-space:nowrap;position:relative;cursor:default;${enabled ? '' : 'opacity:.45;'}`;
-      r.addEventListener('pointerenter', () => {
-        if (enabled) hl(r, true);
-        for (const s of m.querySelectorAll<HTMLElement>('[data-sub]')) if (s.parentElement !== r) s.remove();
-        if (enabled && sub && !r.querySelector('[data-sub]')) r.appendChild(sub());
-      });
-      r.addEventListener('pointerleave', () => hl(r, false));
-      if (enabled && onClick) r.addEventListener('click', (e) => { e.stopPropagation(); closeMenu(); onClick(); });
-      m.appendChild(r);
-      return r;
-    };
-    row('Select layer ›', under.length > 0, undefined, () => {
-      const s = document.createElement('div');
-      s.setAttribute('data-sub', '');
-      s.style.cssText = css + 'position:absolute;left:100%;top:-5px;';
-      for (const it of under) {
-        const r = document.createElement('div');
-        r.setAttribute('data-item', it.id);
-        r.textContent = kindName(it) + (it.locked ? ' (locked)' : '') + (getUI().selection.includes(it.id) ? '  ✓' : '');
-        r.style.cssText = 'padding:4px 14px;white-space:nowrap;cursor:default;';
-        r.addEventListener('pointerenter', () => { hl(r, true); hoverId = it.id; schedule(); });
-        r.addEventListener('pointerleave', () => { hl(r, false); hoverId = null; schedule(); });
-        r.addEventListener('click', (e) => { e.stopPropagation(); closeMenu(); actions.select([it.id]); });
-        s.appendChild(r);
-      }
-      return s;
-    });
     const has = sel.length > 0;
-    row('Duplicate', has, () => { actions.duplicate(sel); });
-    row('Delete', has, () => { actions.remove(sel); });
-    row('Bring to front', has, () => { actions.reorder(sel, 'front'); });
-    row('Send to back', has, () => { actions.reorder(sel, 'back'); });
-    const allLocked = has && sel.every(id => getItem(id)?.locked);
-    row((allLocked ? '✓ ' : '') + 'Lock', has, () => {
-      batch(() => { for (const id of sel) actions.updateItem(id, { locked: !allLocked }); });
+    const one = sel.length === 1 ? getItem(sel[0]) : undefined;
+    const entries: MenuEntry[] = [];
+    if (under.length > 1 || (under.length === 1 && !has)) {
+      entries.push({
+        label: 'Select layer', sub: under.map(it => ({
+          label: kindName(it) + (it.locked ? ' (locked)' : ''), id: it.id, checked: getUI().selection.includes(it.id),
+          action: () => actions.select([it.id]),
+          onActive: (on: boolean) => { hoverId = on ? it.id : hoverId === it.id ? null : hoverId; schedule(); },
+        })),
+      }, 'sep');
+    }
+    if (has) {
+      entries.push(
+        { label: 'Copy', hint: MOD + 'C', action: () => actions.copy(sel) },
+        { label: 'Paste', hint: MOD + 'V', action: () => { actions.paste(); } },
+        { label: 'Duplicate', hint: MOD + 'D', action: () => { actions.duplicate(sel); } },
+        { label: 'Delete', hint: 'Del', action: () => actions.remove(sel) },
+        'sep',
+      );
+      if (one?.kind === 'photo' && !one.locked) entries.push({ label: 'Crop', hint: 'Double-click', action: () => actions.setCropItem(one.id) });
+      if (one?.kind === 'text' && !one.locked) entries.push({ label: 'Edit text', hint: 'Double-click', action: () => actions.setEditingText(one.id) });
+      entries.push(...(ctx.menuExtras?.(sel, p) ?? []), 'sep',
+        { label: 'Bring to front', hint: MOD + 'Shift+]', action: () => actions.reorder(sel, 'front') },
+        { label: 'Bring forward', hint: MOD + ']', action: () => actions.reorder(sel, 'forward') },
+        { label: 'Send backward', hint: MOD + '[', action: () => actions.reorder(sel, 'backward') },
+        { label: 'Send to back', hint: MOD + 'Shift+[', action: () => actions.reorder(sel, 'back') },
+        'sep',
+      );
+      const allLocked = sel.every(id => getItem(id)?.locked);
+      entries.push(
+        { label: 'Lock', checked: allLocked, action: () => batch(() => { for (const id of sel) actions.updateItem(id, { locked: !allLocked }); }) },
+        { label: 'Hide', action: () => batch(() => { for (const id of sel) actions.updateItem(id, { hidden: true }); }) },
+      );
+    } else {
+      entries.push(
+        { label: 'Paste', hint: MOD + 'V', action: () => { actions.paste(); } },
+        { label: 'Select all', hint: MOD + 'A', action: () => actions.selectAll() },
+        'sep',
+        ...(ctx.menuExtras?.(sel, p) ?? []),
+        { label: 'Fit view', hint: MOD + '0', action: fitView },
+      );
+    }
+    const m = openContextMenu(clientX, clientY, entries, () => {
+      if (menu === m) menu = null;
+      if (hoverId) { hoverId = null; schedule(); }
     });
-    document.body.appendChild(m);
-    const r = m.getBoundingClientRect();
-    m.style.left = `${Math.max(0, Math.min(clientX, window.innerWidth - r.width - 4))}px`;
-    m.style.top = `${Math.max(0, Math.min(clientY, window.innerHeight - r.height - 4))}px`;
     menu = m;
   }
-  const onDocPointerDown = (e: PointerEvent) => { if (menu && !menu.contains(e.target as Node)) closeMenu(); };
   function onContextMenu(e: MouseEvent) {
     if (onOverlay(e)) return;
     e.preventDefault();
@@ -1552,6 +1568,11 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     const el = document.activeElement as HTMLElement | null;
     return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
   };
+  /** Focus is on a control that Space / Enter activates (keyboard users): the canvas must not swallow the key. */
+  const onWidget = () => {
+    const el = document.activeElement as HTMLElement | null;
+    return !!el && el !== document.body && (el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'SUMMARY' || el.hasAttribute('role') || !!el.closest('dialog'));
+  };
   function setShift(v: boolean) { if (v !== shiftDown) { shiftDown = v; tr.rotationSnaps(v ? [] : ROT_SNAPS); } }
   function setAlt(v: boolean) {
     if (v === altDown) return;
@@ -1562,12 +1583,11 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
   const isMod = (k: string) => k === 'Control' || k === 'Meta' || k === 'Shift' || k === 'Alt';
   function onKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && menu) { closeMenu(); return; }
     if (e.key === 'Alt') { setAlt(true); if (gestureActive()) e.preventDefault(); }
     if (e.key === 'Shift') setShift(true);
     if (e.key === 'Control' || e.key === 'Meta') ctrlDown = true;
     if (isMod(e.key) && !e.repeat) refreshTransform();
-    if (e.code === 'Space' && !isTyping()) {
+    if (e.code === 'Space' && !isTyping() && !onWidget()) {
       e.preventDefault();
       if (!spaceDown) {
         spaceDown = true;
@@ -1575,7 +1595,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
         else if (!drag) setCursor('grab');
       }
     }
-    if (e.key === 'Enter' && !isTyping() && getUI().cropItem && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === 'Enter' && !isTyping() && !onWidget() && getUI().cropItem && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       actions.setCropItem(null); // Enter applies the crop
     }
@@ -1615,7 +1635,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   container.addEventListener('mousedown', onAux);
   window.addEventListener('pointermove', onWinPointer, true);
   window.addEventListener('pointerdown', onWinPointer, true);
-  window.addEventListener('pointerdown', onDocPointerDown, true);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('blur', onBlur);
@@ -1665,6 +1684,11 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       offscreenCbs.add(cb);
       return () => { offscreenCbs.delete(cb); };
     },
+    zoom: () => view.scale,
+    onZoomChange(cb: (v: number) => void) {
+      zoomCbs.add(cb);
+      return () => { zoomCbs.delete(cb); };
+    },
     destroy() {
       destroyed = true;
       if (raf) cancelAnimationFrame(raf);
@@ -1672,6 +1696,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       if (editor) { editor.ta.remove(); editor = null; }
       closeMenu();
       offscreenCbs.clear();
+      zoomCbs.clear();
       unsubscribe();
       ro.disconnect();
       container.removeEventListener('pointerdown', onPointerDown);
@@ -1685,7 +1710,6 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       container.removeEventListener('mousedown', onAux);
       window.removeEventListener('pointermove', onWinPointer, true);
       window.removeEventListener('pointerdown', onWinPointer, true);
-      window.removeEventListener('pointerdown', onDocPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);

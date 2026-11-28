@@ -4,8 +4,8 @@ Drop photos, get a collage instantly, then arrange it however you want. Fully of
 Windows / macOS / Linux via Tauri 2.
 
 What you can do:
-- Infinite workspace — no boundary. Add an optional frame any time (fit to content, print/social presets with
-  orientation flip, drag its edges); export = frame, selection, or everything
+- Infinite workspace — no boundary. Add an optional sheet (the area that is exported) any time (fit to content, print/social presets with
+  orientation flip, drag its edges); export = sheet, selection, or everything
 - Move / resize / rotate with snapping to edges, centres, **equal gaps** and equal sizes (+ distance labels on Alt-hover).
   Ctrl = keep ratio, Alt = resize from centre, hold Space while dragging = no snapping, Shift while rotating = free
 - Photos (same photo usable many times) and text; Ctrl-drag a photo onto another to swap, Alt-drag to duplicate
@@ -15,24 +15,27 @@ What you can do:
 - Arrange (auto rows / grid) creates a live group: gap, margin, radius sliders re-flow it, drag gutters to resize
   neighbours, order by name/date/shuffle (in the Group section). Also straighten, same height/width/size
 - Layers panel (reorder, hide, lock, groups), align / distribute / straighten / make the same, copy/paste, z-order
-- Frame background: colour or transparent
+- Sheet background: transparent, white, black or any colour
 - **Stationery** — extendable printed layouts that bring their own sheets. First one: a **monthwise calendar**:
   pick the media ratio, months per sheet (1, 2, 3, 4, 6 or 12) and the year, and you get that many sheets laid out
   side by side with a generated, immutable date grid filling exactly half of every month (dates in day-of-week
   columns, Monday start, one font for the whole calendar). The other half is yours — drop as many photos per month
   as you like and arrange them with every normal tych tool. Thin cyan margin guides ("Margin guide px") sit inside
-  every sheet and photo area and photos snap to them; while you drag or resize, labels show the distance to the
+  every sheet and photo area and photos snap to them; added to an existing collage, the sheets are placed beside it; while you drag or resize, labels show the distance to the
   sheet edges. "Export N sheets…" writes one file per sheet
   (`calendar-2026-01.jpg`, `-02`, …): 12 JPEGs at 1 month per sheet, 6 at 2 months per sheet
-- Export PNG / JPEG sized as `3000`, `2x`, `4000w`, `3000h`, `10in@300`; Export selection; Copy as PNG.
-  Rendered from the original files (Rust); cancel an export/copy in progress from the toolbar button.
-  A physical size (`10in@300`) also tags the file's resolution (JPEG JFIF density / PNG `pHYs`), so print
-  software sees 300 dpi instead of assuming 72.
-  Export size/format/quality are remembered across New projects (not when opening a project). Projects save
+- Export PNG / JPEG with two sliders: Scale (0.25–4; 1 = the sheet's own size, the shape always follows the sheet)
+  and Quality (JPEG, default 100); Export selection.
+  Rendered from the original files (Rust); cancel an export in progress from the status bar.
+  Export scale/format/quality are remembered across New projects (not when opening a project). Projects save
   as `.tych` (old `.tych.json` files still open). File menu keeps up to 8 recent projects, and the OS can
   launch tych directly on a project file. Save/open projects, undo/redo everything, crash recovery (autosave)
-- Native File / Edit / View menu bar (Tauri builds); text tool's font list is filled from the fonts installed
+- Native File / Edit / View / Help menu bar (Tauri builds); text tool's font list is filled from the fonts installed
   on the machine when available
+- Keyboard shortcut and mouse gesture sheet on `?` / F1; right-click menus on the canvas and on tray thumbnails;
+  panels (Photos, Layers, inspector) resize by dragging their dividers and inspector sections collapse; errors stay
+  on screen until dismissed and an export shows a progress bar with Cancel in the status bar; the Photos and Layers
+  panels and every menu work from the keyboard
 - Fast import: placeholders instantly, previews stream in (~0.2 s for eight 12–24 MP photos)
 
 Design & research: `result/` (tech stack, UI design, original prototype). Module contracts: `CONTRACT.md`.
@@ -96,7 +99,8 @@ Results land in `bench-results/<label>/` (git-ignored, machine-specific). What e
 src/stationery/ printed-layout plugins: index.ts (registry + field descriptions the inspector renders),
                 calendar.ts (pure date + sheet maths). Add a product = one module + one registry entry
 src/            TypeScript UI: model.ts (types), arrange.ts (pure layout engine), store.ts (state + undo),
-                canvas.ts (Konva editor), main.ts/tray.ts/inspector.ts/toolbar.ts/menu.ts (shell),
+                canvas.ts (Konva editor), main.ts/tray.ts/layers.ts/inspector.ts/toolbar.ts/menu.ts (shell),
+                ctxmenu.ts (context menus), help.ts (shortcut sheet), splitter.ts (panel dividers),
                 api.ts (Rust IPC) + mock.ts (browser backend), platform.ts (dialogs, drops)
 src-tauri/src/  imaging.rs (EXIF-aware probe + cached previews), export.rs (full-res render from originals),
                 project.rs (save/load with relative paths), lib.rs (commands)

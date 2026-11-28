@@ -171,7 +171,7 @@ export function defaultProject(): Project {
     version: 3,
     canvas: { frame: null, background: '#ffffff', padding: 48 },
     arrange: { template: 'auto-rows', gap: 24, margin: 48, fit: 'fill', resizeFrame: true },
-    export: { longEdge: 3000, format: 'jpeg', quality: 92 },
+    export: { longEdge: 3000, format: 'jpeg', quality: 100 },
     assets: [],
     items: [],
     groups: [],

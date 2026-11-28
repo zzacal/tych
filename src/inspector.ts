@@ -1,5 +1,9 @@
 // Right-hand inspector. Context-dependent sections:
-//   nothing selected → Canvas (optional frame, background, padding), Arrange, Export
+//   nothing selected → Sheet (the optional export area, background, padding), Stationery, Arrange, Export
+// v11: every section collapses (click its title; remembered per machine), X/Y/W/H share two rows, and the export
+// is two sliders, Quality and Scale (v12). In the UI the export area is called a SHEET — the same word and the same
+// meaning as a stationery sheet: an area that is exported. "Frame" is kept for the box a photo sits in. The model
+// and store keep their names (canvas.frame, setFrame…).
 //   selection        → Position, Style, (Photo | Text when every selected item is that kind), Group, Align
 // Controls are built once; render() only updates values and never touches the control that has focus,
 // so typing / dragging is not interrupted by store updates. Live edits are coalesced into one undo step.
@@ -9,13 +13,13 @@ import {
 import { getStationery, listStationery, type AnyStationeryDef } from './stationery';
 import { MONTH_NAMES } from './stationery/calendar';
 import {
-  contentBounds, defaultCrop, exportRegion, rotatedBounds,
+  contentBounds, defaultCrop, rotatedBounds,
   type AlignOp, type ExportFormat, type FitMode, type Item, type ItemPatch, type LayoutGroup, type PhotoFit, type Template, type ZOp,
 } from './model';
 import { TEMPLATES } from './toolbar';
 import { getSizeSpec, outputSize, saveExportDefaults, setSizeSpec, sheetOutputSize } from './exporter';
 import {
-  FRAME_PRESETS, describeSize, matchPreset, parseSizeSpec, presetRatio, presetSizeSpec, reshapeKeepArea, resolveSizeSpec,
+  FRAME_PRESETS, matchPreset, parseSizeSpec, presetRatio, reshapeKeepArea, resolveSizeSpec,
   type FramePreset, type Orientation,
 } from './exportsize';
 import * as api from './api';
@@ -29,7 +33,6 @@ export interface InspectorHandlers {
   exportSelection(): void;
   /** Stationery: write one file per sheet. */
   exportSheets(): void;
-  copyPng(): void;
 }
 
 
@@ -37,7 +40,7 @@ export interface InspectorHandlers {
 const CROP_ASPECTS: [string, number, string][] = [
   ['free', 0, 'Free'], ['1:1', 1, '1:1'], ['4:5', 4 / 5, '4:5'], ['3:2', 3 / 2, '3:2'], ['4:3', 4 / 3, '4:3'], ['16:9', 16 / 9, '16:9'], ['circle', 1, 'Circle'],
 ];
-const SIZE_SUGGESTIONS = ['1080', '2048', '3000', '4800', '6000', '1x', '2x', '1080w', '1920w', '1080h', '10in@300', '8x10in@300', '25cm@300'];
+const COLLAPSE_KEY = 'tych:inspector:sections';
 
 type Ctl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
@@ -82,10 +85,34 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const syncs: (() => void)[] = [];
 
   // ----- builders -----
-  const section = (title: string) => {
-    const fs = h('fieldset', {}, h('legend', { textContent: title }));
+  // Collapsible sections: the title is a button. What the user opened / closed is remembered (localStorage);
+  // a section never touched uses its default, which may depend on the project (Stationery opens once one exists).
+  let userCollapsed: Record<string, boolean> = {};
+  try { const r = JSON.parse(localStorage.getItem(COLLAPSE_KEY) ?? '{}'); if (r && typeof r === 'object') userCollapsed = r; } catch { /* default */ }
+  const section = (title: string, defaultCollapsed: () => boolean = () => false) => {
+    const toggle = h('button', { type: 'button', className: 'sec-toggle', textContent: title });
+    const fs = h('fieldset', {}, h('legend', {}, toggle));
+    const isCollapsed = () => userCollapsed[title] ?? defaultCollapsed();
+    const show = () => {
+      const c = isCollapsed();
+      fs.classList.toggle('collapsed', c);
+      toggle.setAttribute('aria-expanded', String(!c));
+    };
+    toggle.addEventListener('click', () => {
+      userCollapsed[title] = !isCollapsed();
+      try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify(userCollapsed)); } catch { /* not remembered */ }
+      show();
+    });
+    syncs.push(show);
     el.appendChild(fs);
     return fs;
+  };
+  /** Two labelled controls on one line (X | Y, W | H). */
+  const pair = (parent: HTMLElement, a: [string, HTMLElement], b: [string, HTMLElement]) => {
+    const cell = ([text, ctl]: [string, HTMLElement]) => h('label', { className: 'cell' }, h('span', { className: 'lbl', textContent: text }), ctl);
+    const r = h('div', { className: 'row2' }, cell(a), cell(b));
+    parent.appendChild(r);
+    return r;
   };
   const row = (parent: HTMLElement, text: string, ...controls: HTMLElement[]) => {
     const r = h('label', { className: 'row' }, h('span', { className: 'lbl', textContent: text }), h('span', { className: 'ctl' }, ...controls));
@@ -186,19 +213,19 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   el.appendChild(header);
 
   // ===================== nothing selected =====================
-  // ----- Canvas (optional export frame) -----
-  const secCanvas = section('Canvas');
+  // ----- Sheet (the optional export area; model: canvas.frame) -----
+  const secCanvas = section('Sheet');
   const p0 = () => getProject();
   const fr = () => p0().canvas.frame;
   const status = h('div', { className: 'hint status' });
   secCanvas.appendChild(status);
-  const btnAddFrame = button('Add frame', () => {
+  const btnAddFrame = button('Add sheet', () => {
     if (contentBounds(p0().items)) actions.frameToContent(); else actions.setFrameAspect(4 / 3);
     actions.setEditingFrame(true);
-  }, 'Constrain the export to a frame around the current content; then drag it or its handles');
-  const btnEditFrame = button('Edit frame', () => actions.setEditingFrame(!getUI().editingFrame), 'Move / resize the frame on the canvas (Esc when done)');
-  const btnToContent = button('Frame to content', () => actions.frameToContent(), 'Fit the frame around all visible items plus the padding');
-  const btnRemoveFrame = button('Remove frame', () => { actions.setEditingFrame(false); actions.setFrame(null); }, 'No frame: export everything (content bounds + padding)');
+  }, 'Add a sheet around the current content: only what is on it is exported');
+  const btnEditFrame = button('Edit sheet', () => actions.setEditingFrame(!getUI().editingFrame), 'Move / resize the sheet on the canvas (Esc when done)');
+  const btnToContent = button('Fit to content', () => actions.frameToContent(), 'Fit the sheet around all visible items plus the padding');
+  const btnRemoveFrame = button('Remove', () => { actions.setEditingFrame(false); actions.setFrame(null); }, 'No sheet: everything is exported');
   buttons(secCanvas, btnAddFrame, btnEditFrame, btnRemoveFrame);
   buttons(secCanvas, btnToContent);
 
@@ -215,24 +242,13 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     }));
   const applyPreset = (p: FramePreset) => {
     lastPreset = p.id;
-    actions.setFrameAspect(presetRatio(p, orient));
-    const spec = presetSizeSpec(p);
-    if (spec) setExportSpec(spec);
+    actions.setFrameAspect(presetRatio(p, orient));   // shape only: the output size is the Scale slider's job
   };
   preset.addEventListener('change', () => {
     const p = FRAME_PRESETS.find(x => x.id === preset.value);
     if (p) applyPreset(p);
   });
-  const presetRow = row(secCanvas, 'Size', preset);
-  const orientSel = h('select', {}, h('option', { value: 'portrait', textContent: 'Portrait' }), h('option', { value: 'landscape', textContent: 'Landscape' }));
-  orientSel.addEventListener('change', () => {
-    orient = orientSel.value as Orientation;
-    const f = fr();
-    if (f && Math.abs(f.w - f.h) > 0.5 && (f.w > f.h) !== (orient === 'landscape')) actions.setFrameAspect(f.h / f.w);
-    else if (!f) { const p = FRAME_PRESETS.find(x => x.id === lastPreset); if (p) applyPreset(p); }
-  });
-  const orientRow = row(secCanvas, 'Orientation', orientSel);
-  orientRow.title = 'Flip the frame between portrait and landscape (keeps centre and area)';
+  const presetRow = row(secCanvas, 'Ratio', preset);
   const rw = h('input', { type: 'number', min: '0.01', step: 'any', className: 'small' });
   const rh = h('input', { type: 'number', min: '0.01', step: 'any', className: 'small' });
   const applyRatio = () => {
@@ -243,17 +259,16 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   rh.addEventListener('change', applyRatio);
   rw.addEventListener('keydown', e => { if (e.key === 'Enter') applyRatio(); });
   rh.addEventListener('keydown', e => { if (e.key === 'Enter') applyRatio(); });
-  row(secCanvas, 'Custom W : H', rw, h('span', { textContent: ':' }), rh);
+  row(secCanvas, 'Custom ratio', rw, h('span', { textContent: ':' }), rh);
   syncs.push(() => {
     const f = fr();
     const cur = f ? f.w / f.h : null;
     if (f && Math.abs(f.w - f.h) > 0.5) orient = f.w > f.h ? 'landscape' : 'portrait';
-    setVal(orientSel, orient);
     const last = FRAME_PRESETS.find(x => x.id === lastPreset);
     const m = f ? (last && Math.abs(presetRatio(last, orient) - cur!) / cur! < 0.003 ? last : matchPreset(f.w, f.h)) : undefined;
     setVal(preset, m ? m.id : 'custom');
     (preset.options[0] as HTMLOptionElement).textContent = f ? 'Custom' : 'Choose…';
-    presetRow.title = f ? '' : 'Choosing a size adds a frame around the content';
+    presetRow.title = f ? '' : 'Choosing a ratio adds a sheet around the content';
     if (document.activeElement === rw || document.activeElement === rh) return;
     const a = rw.valueAsNumber, b = rh.valueAsNumber;
     const shown = Number.isFinite(a) && Number.isFinite(b) && b > 0 ? a / b : NaN;
@@ -270,43 +285,60 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   const fH = num({ min: 20, step: 1, digits: 0 }, () => fr()?.h ?? null, v => setFrameKey('h', Math.round(v)));
   const frameBox = h('div', { className: 'indent' });
   secCanvas.appendChild(frameBox);
-  row(frameBox, 'X px', fX); row(frameBox, 'Y px', fY);
-  row(frameBox, 'W px', fW); row(frameBox, 'H px', fH);
+  pair(frameBox, ['X', fX], ['Y', fY]);
+  // W ⇄ H: portrait <-> landscape in one click (about the centre)
+  const swapWH = button('⇄', () => {
+    const f = fr();
+    if (f) actions.setFrame({ x: Math.round(f.x + f.w / 2 - f.h / 2), y: Math.round(f.y + f.h / 2 - f.w / 2), w: f.h, h: f.w });
+  }, 'Swap width and height');
+  swapWH.className = 'swap';
+  swapWH.setAttribute('aria-label', 'Swap width and height');
+  const whCell = (text: string, ctl: HTMLElement) => h('label', { className: 'cell' }, h('span', { className: 'lbl', textContent: text }), ctl);
+  frameBox.appendChild(h('div', { className: 'row2 with-swap' }, whCell('W', fW), swapWH, whCell('H', fH)));
 
-  let lastBg = '#ffffff';
-  const bgColor = color(() => p0().canvas.background ?? lastBg, v => { lastBg = v; actions.setCanvas({ background: v }, true); });
-  const bgTransparent = check('Transparent', () => p0().canvas.background === null,
-    v => actions.setCanvas({ background: v ? null : lastBg }));
-  // A div (not a <label>) so clicking the row text doesn't toggle the nested checkbox.
-  secCanvas.appendChild(h('div', { className: 'row' }, h('span', { className: 'lbl', textContent: 'Background' }),
-    h('span', { className: 'ctl' }, bgTransparent, bgColor)));
+  // Background: a row of swatches — transparent (the checkerboard), white, black — plus a picker for any colour.
+  const BG_SWATCHES: [string | null, string][] = [[null, 'Transparent'], ['#ffffff', 'White'], ['#000000', 'Black']];
+  const bgButtons = BG_SWATCHES.map(([v, label]) => {
+    const b = h('button', { type: 'button', className: 'swatch' + (v === null ? ' checker' : ''), title: label });
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-label', label);
+    if (v) b.style.background = v;
+    b.addEventListener('click', () => actions.setCanvas({ background: v }));
+    return b;
+  });
+  const bgColor = color(() => p0().canvas.background, v => actions.setCanvas({ background: v }, true));
+  bgColor.title = 'Another colour';
+  bgColor.setAttribute('aria-label', 'Another background colour');
+  const bgGroup = h('span', { className: 'ctl swatches' }, ...bgButtons, bgColor);
+  bgGroup.setAttribute('role', 'radiogroup');
+  bgGroup.setAttribute('aria-label', 'Background');
+  secCanvas.appendChild(h('div', { className: 'row' }, h('span', { className: 'lbl', textContent: 'Background' }), bgGroup));
   const padNum = num({ min: 0, max: 5000, digits: 0 }, () => p0().canvas.padding, v => actions.setCanvas({ padding: Math.round(v) }, true));
   const padRow = row(secCanvas, 'Padding px', padNum);
   syncs.push(() => {
     const p = p0(), f = p.canvas.frame;
-    if (p.canvas.background) lastBg = p.canvas.background;
-    if (f) setText(status, `Frame: ${Math.round(f.w)}×${Math.round(f.h)}`);
-    else {
-      const r = exportRegion(p);
-      setText(status, r ? `Frame: none — exporting everything (${Math.round(r.w)}×${Math.round(r.h)})` : 'Frame: none — nothing to export yet');
-    }
+    const bg = p.canvas.background;
+    BG_SWATCHES.forEach(([v], i) => bgButtons[i].setAttribute('aria-checked', String(v === bg)));
+    bgColor.classList.toggle('on', bg !== null && !BG_SWATCHES.some(([v]) => v === bg));
+    // one short line, and only when there is something to say (the W / H fields already show a sheet's size)
+    setText(status, f ? '' : p.sheets.length ? '' : 'No sheet: everything is exported.');
+    status.hidden = !!f || p.sheets.length > 0;
     const hasContent = !!contentBounds(p.items);
     const editing = getUI().editingFrame;
     btnAddFrame.hidden = !!f;
     btnEditFrame.hidden = !f;
-    setText(btnEditFrame, editing ? 'Done editing' : 'Edit frame');
+    setText(btnEditFrame, editing ? 'Done' : 'Edit sheet');
     btnEditFrame.classList.toggle('on', editing);
     btnToContent.disabled = !hasContent;
     btnRemoveFrame.disabled = !f;
     frameBox.hidden = !f;
-    bgColor.disabled = p.canvas.background === null;
     padNum.disabled = !!f;
     padRow.classList.toggle('disabled', !!f);
-    padRow.title = f ? 'Padding applies only without a frame' : 'Space around the content in the export';
+    padRow.title = f ? 'Padding applies only without a sheet' : 'Space around the content in the export';
   });
 
   // ----- Stationery (v8): printed products — the panel is built from the plugin's own field list -----
-  const secSt = section('Stationery');
+  const secSt = section('Stationery', () => !getProject().stationery && !getProject().sheets.length);
   const stDefs = listStationery();
   const stKind = () => p0().stationery?.kind ?? '';
   const stDef = () => getStationery(stKind());
@@ -318,7 +350,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     v => { if (v === 'none') actions.removeStationery(); else actions.applyStationery(v); },
   );
   const stTypeRow = row(secSt, 'Type', stTypeSel);
-  stTypeRow.title = 'A self-contained printed layout: it creates its own sheets and fixed parts, nothing else changes';
+  stTypeRow.title = 'A ready-made printed layout, e.g. a calendar: one sheet per month with the dates filled in';
   secSt.appendChild(stInfo);
   /** Select values arrive as strings; a numeric-looking one is handed back to the plugin as a number. */
   const unstring = (v: string): string | number => (v !== '' && Number.isFinite(Number(v)) ? Number(v) : v);
@@ -357,19 +389,17 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     + 'they are not printed. 0 = off. A sheet\u2019s long edge is 3000 px.';
   const btnStRebuild = button('Rebuild sheets', () => { const k = stKind(); if (k) actions.applyStationery(k); },
     'Put the fixed parts back on their half of every sheet (your photos are not touched)');
-  const btnStExport = button('Export sheets…', () => handlers.exportSheets(), 'Write one image file per sheet');
-  buttons(secSt, btnStRebuild, btnStExport);
+  buttons(secSt, btnStRebuild);
   syncs.push(() => {
     const def = stDef(), p = p0();
     const o = getStationeryOptions();
     for (const r of stRows) r.el.hidden = !def || r.def.id !== def.id;
-    if (def && o) setText(stInfo, `${def.describe(o)} · drop photos into the empty half of each sheet`);
-    else if (p.stationery) setText(stInfo, `“${p.stationery.kind}” is not available in this build — its sheets still export`);
-    else setText(stInfo, 'Fixed layouts that make their own sheets (a calendar’s dates are generated and cannot be edited).');
+    if (def && o) setText(stInfo, def.describe(o));
+    else if (p.stationery) setText(stInfo, `“${p.stationery.kind}” is not available in this version.`);
+    else setText(stInfo, '');
+    stInfo.hidden = !stInfo.textContent;
     btnStRebuild.hidden = !def;
     marginRow.hidden = !p.sheets.length;
-    btnStExport.disabled = !p.sheets.length;
-    setText(btnStExport, p.sheets.length ? `Export ${p.sheets.length} sheets…` : 'Export sheets…');
   });
 
   // ----- Arrange -----
@@ -379,7 +409,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   row(secArrange, 'Margin px', num({ min: 0, max: 1000, digits: 0 }, () => p0().arrange.margin, v => actions.setArrange({ margin: Math.round(v) })));
   const fitSel = choice([['fill', 'Fill (crop photos)'], ['pad', 'Pad (keep shape)']], () => p0().arrange.fit, v => actions.setArrange({ fit: v as FitMode }));
   const fitRow = row(secArrange, 'Fit', fitSel);
-  const resizeChk = check('Resize frame to fit', () => p0().arrange.resizeFrame, v => actions.setArrange({ resizeFrame: v }));
+  const resizeChk = check('Resize sheet to fit', () => p0().arrange.resizeFrame, v => actions.setArrange({ resizeFrame: v }));
   secArrange.appendChild(resizeChk);
   syncs.push(() => {
     const hasFrame = !!fr();
@@ -391,75 +421,71 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
 
   // ----- Export (always shown: Export selection needs a selection) -----
   const secExport = section('Export');
-  const sizeInp = h('input', { type: 'text', spellcheck: false, placeholder: '3000, 2x, 4000w, 10in@300' });
-  sizeInp.setAttribute('list', 'size-list');
-  sizeInp.title = 'Output size: 3000 (long edge px), 2x (document size × 2), 4000w / 3000h (width / height px), 10in@300 or 25cm@300 (long side at ppi), 8x10in@300';
-  const sizeList = h('datalist', { id: 'size-list' }, ...SIZE_SUGGESTIONS.map(v => h('option', { value: v })));
+  // v12: two sliders. Scale 1 = one pixel per document unit, i.e. the sheet at the size shown in its W / H fields;
+  // the shape always follows the sheet. Internally the scale is the size spec "<n>x" (exporter.ts).
   const sizeOut = h('div', { className: 'hint size-out' });
-  row(secExport, 'Size', sizeInp, sizeList);
-  secExport.appendChild(sizeOut);
   const scopeNow = () => (getUI().selection.length ? { ids: getUI().selection.slice() } : undefined);
-  /** Accept a size spec: remember the text and mirror the resolved long edge into project.export. */
-  function setExportSpec(raw: string) {
+  const scaleNow = (): number | null => {
+    const spec = parseSizeSpec(getSizeSpec(p0()));
+    if (!('error' in spec) && spec.kind === 'scale') return spec.factor;
+    const o = outputSize(p0());
+    return o ? Math.max(o.w, o.h) / Math.max(o.region.w, o.region.h) : 1;
+  };
+  const saveDefaults = () => saveExportDefaults({ sizeSpec: getSizeSpec(p0()), longEdge: p0().export.longEdge, format: p0().export.format, quality: p0().export.quality });
+  function setScale(v: number) {
+    const raw = `${Math.round(v * 100) / 100}x`;
     setSizeSpec(raw);
     const spec = parseSizeSpec(raw);
     const o = outputSize(p0());
-    if ('error' in spec) { render(); return; }
-    const r = resolveSizeSpec(spec, o?.region ?? { w: 3000, h: 2250 });
-    if ('error' in r) { render(); return; }
-    if (r.longEdge !== p0().export.longEdge) actions.setExport({ longEdge: r.longEdge }); else render();
-    if (document.activeElement !== sizeInp) sizeInp.value = raw;
-    saveExportDefaults({ sizeSpec: raw, longEdge: p0().export.longEdge, format: p0().export.format, quality: p0().export.quality });
+    const r = 'error' in spec ? spec : resolveSizeSpec(spec, o?.region ?? { w: 3000, h: 2250 });
+    if (!('error' in r) && r.longEdge !== p0().export.longEdge) actions.setExport({ longEdge: r.longEdge }); else render();
+    saveDefaults();
   }
-  sizeInp.addEventListener('input', () => setExportSpec(sizeInp.value));
-  sizeInp.addEventListener('keydown', e => { if (e.key === 'Enter') { setExportSpec(sizeInp.value); sizeInp.blur(); } });
-  syncs.push(() => {
-    const p = p0();
-    const raw = document.activeElement === sizeInp ? sizeInp.value : getSizeSpec(p);
-    setVal(sizeInp, raw);
-    const spec = parseSizeSpec(raw);
-    const scope = scopeNow();
-    const line = (o: ReturnType<typeof outputSize>, label: string) => {
-      if ('error' in spec) return spec.error;
-      if (!o) return `${label}: nothing to export yet`;
-      const r = resolveSizeSpec(spec, o.region);
-      return 'error' in r ? r.error : `${label} ${describeSize(r)}`;
-    };
-    const full = line(outputSize(p), p.canvas.frame ? 'Frame' : 'All');
-    const lines = [full];
-    if (scope) lines.push(line(outputSize(p, scope), 'Selection'));
-    if (p.sheets.length) {
-      const o = sheetOutputSize(p, p.sheets[0]);
-      lines.push(`Each sheet ${Math.round(o.region.w)}\u00d7${Math.round(o.region.h)} \u2192 ${o.w}\u00d7${o.h} px \u00d7 ${p.sheets.length}`);
-    }
-    setText(sizeOut, lines.join('\n'));
-    sizeOut.classList.toggle('missing', 'error' in spec || /Too large|at least/.test(sizeOut.textContent));
-  });
+  const [scR, scN] = slider({ min: 0.25, max: 4, step: 0.25, digits: 2 }, scaleNow, setScale);
+  const scaleRow = row(secExport, 'Scale', scR, scN);
+  scaleRow.title = 'Output size as a multiple of the sheet: 1 = the sheet’s own size, 2 = twice as many pixels each way';
+  const [quR, quN] = slider({ min: 1, max: 100 }, () => p0().export.quality, v => { actions.setExport({ quality: Math.round(v) }); saveDefaults(); });
+  const qRow = row(secExport, 'Quality', quR, quN);
   row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG']], () => p0().export.format, v => {
     actions.setExport({ format: v as ExportFormat });
-    saveExportDefaults({ sizeSpec: getSizeSpec(p0()), longEdge: p0().export.longEdge, format: v as ExportFormat, quality: p0().export.quality });
+    saveDefaults();
   }));
-  const qRow = row(secExport, 'Quality', num({ min: 1, max: 100, digits: 0 }, () => p0().export.quality, v => {
-    const quality = Math.round(v);
-    actions.setExport({ quality });
-    saveExportDefaults({ sizeSpec: getSizeSpec(p0()), longEdge: p0().export.longEdge, format: p0().export.format, quality });
-  }));
-  const btnExport = button('Export…', () => handlers.exportImage(), 'Export the frame (or everything when there is no frame) — Ctrl+E');
-  const btnExportSel = button('Export selection', () => handlers.exportSelection(), 'Export only the selected items, cropped to their bounds (frame ignored) — Ctrl+Shift+E');
-  const btnCopy = button('Copy as PNG', () => handlers.copyPng(), 'Copy the export (or the selection) to the clipboard as PNG — Ctrl+Shift+C');
+  secExport.appendChild(sizeOut);
+  syncs.push(() => {
+    const p = p0();
+    const scope = scopeNow();
+    const spec = parseSizeSpec(getSizeSpec(p));
+    const line = (o: ReturnType<typeof outputSize>, label: string) => {
+      if ('error' in spec) return spec.error;
+      if (!o) return '';
+      const r = resolveSizeSpec(spec, o.region);
+      return 'error' in r ? r.error : `${label}: ${r.w} × ${r.h} px`;
+    };
+    const lines: string[] = [];
+    if (p.sheets.length) {
+      const o = sheetOutputSize(p, p.sheets[0]);
+      lines.push(`Each sheet: ${o.w} × ${o.h} px`);
+    }
+    if (p.canvas.frame || !p.sheets.length) lines.push(line(outputSize(p), p.canvas.frame ? 'Sheet' : 'Everything'));
+    if (scope) lines.push(line(outputSize(p, scope), 'Selection'));
+    setText(sizeOut, lines.filter(Boolean).join('\n'));
+    sizeOut.classList.toggle('missing', 'error' in spec || /Too large|at least/.test(sizeOut.textContent));
+    const png = p.export.format === 'png';
+    quR.disabled = quN.disabled = png;
+    qRow.classList.toggle('disabled', png);
+    qRow.title = png ? 'PNG is lossless: quality does not apply' : 'JPEG quality: 100 = best, larger file';
+  });
+  const btnExport = button('Export…', () => handlers.exportImage(), 'Export the sheet (or everything when there is none) — Ctrl+E');
+  const btnExportSel = button('Export selection', () => handlers.exportSelection(), 'Export only the selected items, cropped to their bounds — Ctrl+Shift+E');
   const btnSheets = button('Export sheets…', () => handlers.exportSheets(),
-    'Stationery: one file per sheet, named <base>-01, -02, … (the size above applies to each sheet)');
+    'One file per sheet, named -01, -02, …');
   buttons(secExport, btnExport);
   buttons(secExport, btnExportSel);
   buttons(secExport, btnSheets);
-  buttons(secExport, btnCopy);
   syncs.push(() => {
     const p = p0();
-    qRow.hidden = p.export.format !== 'jpeg';
     btnExport.disabled = !outputSize(p);
     btnExportSel.disabled = !getUI().selection.length || !outputSize(p, { ids: getUI().selection.slice() });
-    btnCopy.disabled = !outputSize(p, scopeNow());
-    setText(btnCopy, scopeNow() ? 'Copy selection as PNG' : 'Copy as PNG');
     btnSheets.hidden = !p.sheets.length;
     setText(btnSheets, `Export ${p.sheets.length} sheets…`);
   });
@@ -494,8 +520,8 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     v => { const it = first(); if (it && !multi()) actions.setFrames([{ id: it.id, frame: { h: v } }], true); });
   const posR = num({ min: -360, max: 360, step: 1, digits: 1 }, () => multi() ? null : first()?.frame.rotation ?? null,
     v => { const it = first(); if (it && !multi()) actions.setFrames([{ id: it.id, frame: { rotation: v } }], true); });
-  row(secPos, 'X px', posX); row(secPos, 'Y px', posY);
-  row(secPos, 'W px', posW); row(secPos, 'H px', posH);
+  pair(secPos, ['X', posX], ['Y', posY]);
+  pair(secPos, ['W', posW], ['H', posH]);
   row(secPos, 'Rotation °', posR);
   const allSel = (f: (i: Readonly<Item>) => boolean) => selected().length > 0 && selected().every(f);
   secPos.appendChild(h('div', { className: 'checks' },
@@ -575,7 +601,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const it = first();
     if (!it) return;
     actions.setCropItem(getUI().cropItem === it.id ? null : it.id);
-  }, 'Drag the photo inside its frame; wheel zooms. Esc when done.');
+  }, 'Drag the photo inside its frame; wheel zooms. Enter or Esc when done. Double-clicking the photo does the same.');
   const btnResetCrop = button('Reset crop', () => patchAll('crop-reset', false, () => ({ crop: defaultCrop() }), isPhoto));
   buttons(secPhoto, btnCrop, btnResetCrop);
   const flips = h('div', { className: 'checks' },
@@ -596,7 +622,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     () => ({ adjust: { brightness: 0, contrast: 0, saturation: 0, grayscale: false } }), isPhoto));
   buttons(secPhoto, btnResetAdj);
   const btnReplace = button('Replace…', () => { const it = first(); if (it) handlers.replacePhoto(it.id); }, 'Pick another file for this frame (keeps size and style)');
-  const btnBg = button('Fill frame', () => { const it = first(); if (it) actions.fillFrame(it.id); }, 'Make this photo cover the whole frame and send it to the back');
+  const btnBg = button('Fill sheet', () => { const it = first(); if (it) actions.fillFrame(it.id); }, 'Make this photo cover the whole sheet and send it to the back');
   buttons(secPhoto, btnReplace, btnBg);
   syncs.push(() => {
     const single = selected().length === 1;
@@ -607,7 +633,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     photoName.title = a?.path ?? '';
     btnCrop.disabled = btnReplace.disabled = !single;
     btnBg.disabled = !single || !getProject().canvas.frame;
-    btnBg.title = getProject().canvas.frame ? 'Make this photo cover the whole frame and send it to the back' : 'Add a frame first (Canvas section)';
+    btnBg.title = getProject().canvas.frame ? 'Make this photo cover the whole sheet and send it to the back' : 'Add a sheet first';
     setText(btnCrop, it && getUI().cropItem === it.id ? 'Done cropping' : 'Adjust crop');
   });
 
@@ -658,8 +684,8 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const c = cal();
     const whole = !!p0().stationery;
     setText(calInfo, s.length === 1 && c
-      ? `${MONTH_NAMES[c.month - 1]} ${c.year} · dates are generated and cannot be edited${whole ? ' · settings apply to the whole calendar' : ''}`
-      : `${s.length} month grids · dates are generated and cannot be edited`);
+      ? `${MONTH_NAMES[c.month - 1]} ${c.year}${whole ? ' · changes apply to every month' : ''}`
+      : `${s.length} months${whole ? ' · changes apply to every month' : ''}`);
   });
 
   // ----- Group (selection belongs to one LayoutGroup) -----
@@ -746,7 +772,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const n = selected().filter(i => !i.locked && !i.hidden).length;
     distH.disabled = distV.disabled = n < 3;
     const single = getUI().selection.length <= 1, hasFrame = !!getProject().canvas.frame;
-    setText(alignHint, !single ? 'Aligns to the selection bounds.' : hasFrame ? 'Aligns to the frame.' : 'One item aligns to the frame — add a frame first.');
+    setText(alignHint, !single ? 'Aligns to the selection bounds.' : hasFrame ? 'Aligns to the sheet.' : 'Add a sheet to align a single item to it.');
     for (const b of alignBtns) b.disabled = single && !hasFrame;
     sameBox.hidden = getUI().selection.length < 2;
   });
