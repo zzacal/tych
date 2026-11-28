@@ -1,7 +1,8 @@
 // Left photo tray: every imported asset. Click adds one more instance of the photo at the view centre;
 // pointer-drag onto the canvas places it at the drop point; Alt+drop onto a photo replaces that photo.
 // Uses pointer events, NOT HTML5 drag-and-drop (Tauri's native file-drop handler disables it on Windows).
-import { actions, getItem, getProject, subscribe } from './store';
+import { actions, getItem, getProject } from './store';
+import { setHidden, setText, setTitle, subscribeFrame } from './dom';
 import type { Asset } from './model';
 
 export interface TrayDropTarget {
@@ -160,20 +161,20 @@ export function createTray(el: HTMLElement, opts: TrayOptions) {
       t.missing = !!a.missing;
       if (list.children[i] !== t.el) list.insertBefore(t.el, list.children[i] ?? null);
       const n = uses.get(a.id) ?? 0;
-      t.badge.textContent = n ? String(n) : '';
-      t.badge.hidden = n === 0;
+      setText(t.badge, n ? String(n) : '');
+      setHidden(t.badge, n === 0);
       t.el.classList.toggle('used', n > 0);
       t.el.classList.toggle('missing', !!a.missing);
-      t.name.textContent = a.missing ? `Relink… ${a.name}` : a.name;
-      t.el.title = a.missing
+      setText(t.name, a.missing ? `Relink… ${a.name}` : a.name);
+      setTitle(t.el, a.missing
         ? `${a.name} — file not found. Click to relink.\n${a.path}`
-        : `${a.name} · ${a.width}×${a.height}\nUsed ${n}×. Click to add to the canvas, drag to place, Alt+drop onto a photo to replace it. Right-click to remove.`;
+        : `${a.name} · ${a.width}×${a.height}\nUsed ${n}×. Click to add to the canvas, drag to place, Alt+drop onto a photo to replace it. Right-click to remove.`);
     });
-    title.textContent = p.assets.length ? `Photos (${p.assets.length})` : 'Photos';
-    hint.textContent = p.assets.length ? 'Click adds · drag places · Alt+drop replaces'
-      : 'Add photos or drop files anywhere on the window.';
+    setText(title, p.assets.length ? `Photos (${p.assets.length})` : 'Photos');
+    setText(hint, p.assets.length ? 'Click adds · drag places · Alt+drop replaces'
+      : 'Add photos or drop files anywhere on the window.');
   }
-  subscribe(render);
+  subscribeFrame(render);
   render();
   return { render };
 }

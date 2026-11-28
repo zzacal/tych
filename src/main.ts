@@ -20,6 +20,7 @@ import {
   askSaveChanges, installCloseGuard, onFileDrop, onExportProgress, requestWindowClose, setWindowTitle,
 } from './platform';
 import * as mockModule from './mock';
+import { setText } from './dom';
 import { markMissingAssets, registerFiles } from './mock';
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -530,7 +531,7 @@ function statusLine() {
 
 function updateChrome() {
   const ui = getUI(), p = getProject();
-  statusText.textContent = statusLine();
+  setText(statusText, statusLine());
   toolbar.update({
     canUndo: canUndo(), canRedo: canRedo(),
     hasPhotos: p.items.some(it => it.kind === 'photo'), exporting,
@@ -564,10 +565,17 @@ function fitAll() { canvas?.fitAll(); }
 function fitSelection() { canvas?.fitSelection(); }
 
 let lastItemCount = 0;
+// Toolbar, status bar and window title follow the store once per frame (a drag commits every pointer step).
+let chromeQueued = false;
+function scheduleChrome() {
+  if (chromeQueued) return;
+  chromeQueued = true;
+  requestAnimationFrame(() => { chromeQueued = false; updateChrome(); });
+}
 subscribe(() => {
   revision++;
   prunePreviews();
-  updateChrome();
+  scheduleChrome();
   const ui = getUI();
   if (ui.message) { message(ui.message); actions.clearMessage(); }
   const n = getProject().items.length;

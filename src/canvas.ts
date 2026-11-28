@@ -296,7 +296,12 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   let suppress = 0, pendingRender = false;
   let gesture = 0;
   let trKey = '';
-  let raf = 0;
+  let raf = 0, overlayRaf = 0;
+  let guttersKey = '';
+  let drawnProject: unknown = null, drawnDocState = '', docDirty = true;
+  let reconciledItems: readonly Item[] | null = null, reconciledState = '', imagesDirty = true;
+  let drawnGutters: Gutter[] | null = null;
+  let gutterCache: { project: unknown; groupId: string; list: Gutter[] } | null = null;
   let destroyed = false;
   let trIds = '';
   let menu: HTMLDivElement | null = null;
@@ -408,6 +413,22 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (raf || destroyed) return;
     raf = requestAnimationFrame(() => { raf = 0; render(); });
   }
+  /**
+   * Hover-only changes (which group's gutters show, which gutter is lit, the Alt distance lines) touch nothing but
+   * the ui layer, so they redraw just that - never the document layer with every photo on it. Skipped when the
+   * overlay would come out identical, and when a full render is already queued (it draws the overlay too).
+   */
+  function scheduleOverlay() {
+    if (overlayRaf || raf || destroyed) return;
+    overlayRaf = requestAnimationFrame(() => {
+      overlayRaf = 0;
+      if (destroyed) return;
+      const measured = measuring;
+      const changed = drawGutters();
+      if (!gestureActive()) drawMeasure();
+      if (changed || measuring || measured) uiLayer.batchDraw();
+    });
+  }
   function onStore() {
     if (suppress) { pendingRender = true; return; }
     render();
@@ -429,7 +450,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     }
     requested.delete(it.assetId);
     if (img.complete && img.naturalWidth > 0) return 'r:' + img.src.length;
-    if (!waiting.has(img)) { waiting.add(img); img.addEventListener('load', schedule, { once: true }); }
+    if (!waiting.has(img)) { waiting.add(img); img.addEventListener('load', () => { imagesDirty = true; schedule(); }, { once: true }); }
     return 'l';
   }
 
@@ -445,7 +466,16 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     return drag.frames.map(f => f.id);
   }
 
-  function reconcile(items: readonly Item[], editingId: string | null) {
+  /**
+   * Bring the item nodes in line with the project. Skipped when nothing it depends on changed since the last run:
+   * the items array (the store replaces it on every commit and keeps it for selection / view changes), the item
+   * being edited, the drag state that reorders nodes, and the preview images (imagesDirty). Panning, zooming,
+   * selecting and hovering therefore no longer rebuild a key for every item.
+   */
+  function reconcile(items: readonly Item[], editingId: string | null): boolean {
+    const state = `${editingId}|${swappingId()}|${draggedTopIds().join(',')}`;
+    if (items === reconciledItems && state === reconciledState && !imagesDirty) return false;
+    reconciledItems = items; reconciledState = state; imagesDirty = false;
     const seen = new Set<string>();
     for (const it of items) seen.add(it.id);
     for (const [id, g] of nodes) if (!seen.has(id)) { g.destroy(); nodes.delete(id); nodeKeys.delete(id); }
@@ -476,6 +506,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       const top = new Set(topIds);
       for (const it of items) if (top.has(it.id)) nodes.get(it.id)?.moveToTop();
     }
+    return true;
   }
 
   function syncTransformer(items: readonly Item[]) {
@@ -618,7 +649,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     }
 
     syncSheets();
-    reconcile(project.items, editor?.id ?? ui.editingText ?? null);
+    const reconciled = reconcile(project.items, editor?.id ?? ui.editingText ?? null);
     syncTransformer(project.items);
 
     const crop = ui.cropItem ? getItem(ui.cropItem) : undefined;
@@ -658,7 +689,15 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     }
 
     syncEditor();
-    docLayer.batchDraw();
+    // The document layer (every photo, shadow and date grid) is repainted only when something on it changed: the
+    // project, the item nodes, the view, the crop / swap state, the theme or the stage size. A selection change, a
+    // hover outline, the marquee or a guide repaints the ui layer alone. (Konva also redraws a layer by itself when a
+    // node attribute changes; this explicit draw covers what lives outside attributes - custom scene / clip funcs.)
+    const docState = `${view.x},${view.y},${view.scale}|${stage.width()}x${stage.height()}|${dark?.matches}|${ui.cropItem}|${drag?.mode === 'crop'}|${swappingId()}`;
+    if (reconciled || docDirty || project !== drawnProject || docState !== drawnDocState) {
+      drawnProject = project; drawnDocState = docState; docDirty = false;
+      docLayer.batchDraw();
+    }
     uiLayer.batchDraw();
 
     const off = computeOffscreen();
@@ -977,6 +1016,13 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   }
   /** Gaps between adjacent members of a group (member right/bottom edge + gap ≈ neighbour left/top edge). */
   function groupGutters(g: LayoutGroup): Gutter[] {
+    const project = getProject();
+    if (gutterCache && gutterCache.project === project && gutterCache.groupId === g.id) return gutterCache.list;
+    const list = computeGutters(g);
+    gutterCache = { project, groupId: g.id, list };
+    return list;
+  }
+  function computeGutters(g: LayoutGroup): Gutter[] {
     const ms = g.itemIds.map(id => getItem(id)).filter((it): it is Item => !!it && !it.hidden && it.groupId === g.id);
     const tol = Math.max(1, g.gap * 0.25 + 0.5);
     const out: Gutter[] = [];
@@ -1023,11 +1069,17 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     }
     return null;
   }
-  function drawGutters() {
-    gutters.destroyChildren();
+  /** Rebuilds the gutter bars when they differ from what is drawn. Returns whether anything changed. */
+  function drawGutters(): boolean {
     const k = 1 / view.scale;
     const active = drag?.mode === 'gutter' ? { axis: drag.g.axis, at: drag.g.at + drag.applied } : hoverGutter;
-    for (const gu of activeGutters()) {
+    const list = activeGutters();
+    // the list is memoised per project + group, so its identity stands for its content
+    const key = list.length ? `${gutterCache?.groupId}|${view.scale}|${active ? `${active.axis}${active.at}` : ''}` : '';
+    if (key === guttersKey && (list === drawnGutters || (!list.length && !drawnGutters?.length))) return false;
+    guttersKey = key; drawnGutters = list;
+    gutters.destroyChildren();
+    for (const gu of list) {
       const on = !!active && active.axis === gu.axis && Math.abs(active.at - gu.at) < 0.75;
       const t = (on ? 4 : 3) * k;
       const r = gu.axis === 'x'
@@ -1035,6 +1087,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
         : { x: gu.lo, y: gu.at - t / 2, width: gu.hi - gu.lo, height: t };
       gutters.add(new Konva.Rect({ name: 'gutter', ...r, fill: ACCENT, opacity: on ? 0.95 : 0.55, listening: false }));
     }
+    return true;
   }
   /** Drive store.moveGutter to a total displacement of `total` doc units from the gesture start. */
   function applyGutter(d: GutterDrag, total: number) {
@@ -1306,6 +1359,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       g.setAttrs({ x: f.x + f.w / 2 + p.x - d.p0.x, y: f.y + f.h / 2 + p.y - d.p0.y, opacity: it.style.opacity * 0.7 });
       const t = itemAtDoc(p, x => selectable(x) && x.kind === 'photo' && x.id !== d.hit);
       d.swapTarget = t?.id ?? null;
+      docDirty = true;
       render();
       return;
     }
@@ -1353,7 +1407,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
       if (gu) setCursor(gutterCursor(gu));
       else setCursor((ci && insideItem(ci, p)) || itemAtDoc(p) ? 'move' : '');
       // hover-dependent overlays: gutters of the hovered group, Alt distance labels
-      if (altDown || measuring || (getProject().groups?.length ?? 0) > 0) schedule();
+      if (altDown || measuring || (getProject().groups?.length ?? 0) > 0) scheduleOverlay();
       return;
     }
     if (e.pointerId !== drag.pointerId) return;
@@ -1434,6 +1488,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     if (d.mode === 'move') {
       if (d.special === 'swap' && d.started) {
         nodeKeys.delete(d.hit); // the dragged photo returns to its own frame
+        imagesDirty = true;     // (forces the next reconcile even if the swap is cancelled and nothing else changed)
         if (!cancelled && d.swapTarget) actions.swapPhotos(d.hit, d.swapTarget);
       }
       if (!cancelled && d.dup && d.started) actions.recordDuplicateDelta(d.dup.from, d.dup.to);
@@ -1586,7 +1641,8 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
   render();
 
   return {
-    refresh: render,
+    // the shell calls this when a preview became available (and for anything else outside the store)
+    refresh() { imagesDirty = true; docDirty = true; render(); },
     fitView,
     fitAll: fitView,
     fitSelection,
@@ -1612,6 +1668,7 @@ export function createCanvas(container: HTMLElement, ctx: RenderCtx & { requestI
     destroy() {
       destroyed = true;
       if (raf) cancelAnimationFrame(raf);
+      if (overlayRaf) cancelAnimationFrame(overlayRaf);
       if (editor) { editor.ta.remove(); editor = null; }
       closeMenu();
       offscreenCbs.clear();

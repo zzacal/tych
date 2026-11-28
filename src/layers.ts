@@ -2,7 +2,8 @@
 // pointer-drag reorders (mapped onto store reorder ops), text buttons toggle hidden / locked.
 // v4: members of a LayoutGroup are listed indented under a "Group (N)" header row (placed at the group's topmost
 // member) with an Ungroup button; hovering a row highlights the item on the canvas.
-import { actions, getProject, getUI, subscribe } from './store';
+import { actions, getProject, getUI } from './store';
+import { setAttr, setHidden, setText, setTitle, subscribeFrame } from './dom';
 import type { Item, LayoutGroup } from './model';
 import { MONTH_NAMES } from './stationery/calendar';
 
@@ -15,8 +16,10 @@ export interface LayersOptions {
   hover?(id: string | null): void;
 }
 
-export function itemName(it: Readonly<Item>): string {
+export function itemName(it: Readonly<Item>, assetNames?: ReadonlyMap<string, string>): string {
   if (it.kind === 'photo') {
+    // a whole list passes a lookup built once, instead of searching the assets for every row
+    if (assetNames) return (it.assetId !== undefined ? assetNames.get(it.assetId) : undefined) ?? 'Photo';
     const a = getProject().assets.find(x => x.id === it.assetId);
     return a ? a.name : 'Photo';
   }
@@ -193,6 +196,7 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
   function render() {
     const p = getProject();
     const sel = new Set(getUI().selection);
+    const assetNames = new Map(p.assets.map(a => [a.id, a.name]));
     const groups = new Map<string, Readonly<LayoutGroup>>((p.groups ?? []).map(g => [g.id, g]));
     const byZ = p.items.slice().reverse();           // top first
     // Visual order: free items in z order; a group's header appears where its topmost member is, members follow.
@@ -218,35 +222,35 @@ export function createLayers(el: HTMLElement, opts: LayersOptions = {}) {
       if (e.kind === 'group') {
         let r = groupRows.get(e.g.id);
         if (!r) { r = makeGroupRow(e.g.id); groupRows.set(e.g.id, r); }
-        r.name.textContent = `Group (${e.n})`;
-        r.name.title = `Layout group of ${e.n} photos — click to select them all`;
+        setText(r.name, `Group (${e.n})`);
+        setTitle(r.name, `Layout group of ${e.n} photos — click to select them all`);
         r.el.classList.toggle('selected', e.g.itemIds.length > 0 && e.g.itemIds.every(id => sel.has(id)));
         node = r.el;
       } else {
         const it = e.it, id = it.id;
         let r = rows.get(id);
         if (!r) { r = makeRow(id); rows.set(id, r); }
-        r.kind.textContent = KIND_LABEL[it.kind];
-        const nm = itemName(it);
-        if (r.name.textContent !== nm) r.name.textContent = nm;
-        r.name.title = nm;
-        r.eye.textContent = it.hidden ? 'Show' : 'Hide';
-        r.eye.title = it.hidden ? 'Hidden — click to show' : 'Click to hide';
-        r.lock.textContent = it.locked ? 'Unlock' : 'Lock';
-        r.lock.title = it.locked ? 'Locked — click to unlock' : 'Click to lock (cannot be selected or moved on the canvas)';
+        setText(r.kind, KIND_LABEL[it.kind]);
+        const nm = itemName(it, assetNames);
+        setText(r.name, nm);
+        setTitle(r.name, nm);
+        setText(r.eye, it.hidden ? 'Show' : 'Hide');
+        setTitle(r.eye, it.hidden ? 'Hidden — click to show' : 'Click to hide');
+        setText(r.lock, it.locked ? 'Unlock' : 'Lock');
+        setTitle(r.lock, it.locked ? 'Locked — click to unlock' : 'Click to lock (cannot be selected or moved on the canvas)');
         r.el.classList.toggle('selected', sel.has(id));
         r.el.classList.toggle('is-hidden', it.hidden);
         r.el.classList.toggle('is-locked', it.locked);
         r.el.classList.toggle('in-group', e.inGroup);
-        r.el.setAttribute('aria-selected', String(sel.has(id)));
+        setAttr(r.el, 'aria-selected', String(sel.has(id)));
         node = r.el;
       }
       if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
     });
-    empty.hidden = order.length > 0;
-    title.textContent = order.length ? `Layers (${order.length})` : 'Layers';
+    setHidden(empty, order.length > 0);
+    setText(title, order.length ? `Layers (${order.length})` : 'Layers');
   }
-  subscribe(render);
+  subscribeFrame(render);
   render();
   return { render };
 }

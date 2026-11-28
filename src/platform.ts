@@ -167,7 +167,11 @@ export function onExportProgress(cb: (done: number, total: number) => void): voi
 
 /** document.title always; native window title too when Tauri permits it. */
 let titlePermitted = true;
+let lastTitle: string | null = null;
 export function setWindowTitle(title: string): void {
+  // called on every store change; the title itself changes a few times per session (and is an IPC call in Tauri)
+  if (title === lastTitle) return;
+  lastTitle = title;
   document.title = title;
   if (isTauri && titlePermitted) {
     getCurrentWindow().setTitle(title).catch(() => { titlePermitted = false; });

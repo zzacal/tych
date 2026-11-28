@@ -1,4 +1,5 @@
 // Toolbar buttons. Pure view: handlers are supplied by main.ts.
+import { setAttr, setText, setTitle } from './dom';
 import type { Template } from './model';
 
 export const TEMPLATES: [Template, string][] = [
@@ -86,13 +87,13 @@ export function createToolbar(el: HTMLElement, h: ToolbarHandlers) {
       exportingNow = s.exporting;
       exp.disabled = s.exporting ? false : !s.canExport;
       frame.classList.toggle('on', s.editingFrame);
-      frame.setAttribute('aria-pressed', String(s.editingFrame));
-      frame.title = s.editingFrame ? 'Stop editing the frame (Esc)'
-        : s.hasFrame ? 'Edit the export frame: drag to move, handles to resize' : 'Add an export frame around the content and edit it';
-      exp.textContent = s.exporting ? 'Cancel' : 'Export';
-      exp.title = s.exporting ? 'Cancel the export in progress' : `Export image (${mod}E)`;
+      setAttr(frame, 'aria-pressed', String(s.editingFrame));
+      setTitle(frame, s.editingFrame ? 'Stop editing the frame (Esc)'
+        : s.hasFrame ? 'Edit the export frame: drag to move, handles to resize' : 'Add an export frame around the content and edit it');
+      setText(exp, s.exporting ? 'Cancel' : 'Export');
+      setTitle(exp, s.exporting ? 'Cancel the export in progress' : `Export image (${mod}E)`);
       arrange.disabled = !s.hasPhotos;
-      arrange.title = `${s.arrangeLabel} (${mod}G)`;
+      setTitle(arrange, `${s.arrangeLabel} (${mod}G)`);
       if (document.activeElement !== tpl && tpl.value !== s.template) tpl.value = s.template;
     },
   };

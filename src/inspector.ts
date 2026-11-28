@@ -4,7 +4,7 @@
 // Controls are built once; render() only updates values and never touches the control that has focus,
 // so typing / dragging is not interrupted by store updates. Live edits are coalesced into one undo step.
 import {
-  actions, getItem, getProject, getStationeryOptions, getUI, subscribe, type ArrangeOrder, type GroupPatch,
+  actions, getItem, getProject, getStationeryOptions, getUI, type ArrangeOrder, type GroupPatch,
 } from './store';
 import { getStationery, listStationery, type AnyStationeryDef } from './stationery';
 import { MONTH_NAMES } from './stationery/calendar';
@@ -19,6 +19,7 @@ import {
   type FramePreset, type Orientation,
 } from './exportsize';
 import * as api from './api';
+import { setText, subscribeFrame } from './dom';
 import { FONTS } from './mock';
 
 export interface InspectorHandlers {
@@ -284,16 +285,16 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   syncs.push(() => {
     const p = p0(), f = p.canvas.frame;
     if (p.canvas.background) lastBg = p.canvas.background;
-    if (f) status.textContent = `Frame: ${Math.round(f.w)}×${Math.round(f.h)}`;
+    if (f) setText(status, `Frame: ${Math.round(f.w)}×${Math.round(f.h)}`);
     else {
       const r = exportRegion(p);
-      status.textContent = r ? `Frame: none — exporting everything (${Math.round(r.w)}×${Math.round(r.h)})` : 'Frame: none — nothing to export yet';
+      setText(status, r ? `Frame: none — exporting everything (${Math.round(r.w)}×${Math.round(r.h)})` : 'Frame: none — nothing to export yet');
     }
     const hasContent = !!contentBounds(p.items);
     const editing = getUI().editingFrame;
     btnAddFrame.hidden = !!f;
     btnEditFrame.hidden = !f;
-    btnEditFrame.textContent = editing ? 'Done editing' : 'Edit frame';
+    setText(btnEditFrame, editing ? 'Done editing' : 'Edit frame');
     btnEditFrame.classList.toggle('on', editing);
     btnToContent.disabled = !hasContent;
     btnRemoveFrame.disabled = !f;
@@ -362,13 +363,13 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const def = stDef(), p = p0();
     const o = getStationeryOptions();
     for (const r of stRows) r.el.hidden = !def || r.def.id !== def.id;
-    if (def && o) stInfo.textContent = `${def.describe(o)} · drop photos into the empty half of each sheet`;
-    else if (p.stationery) stInfo.textContent = `“${p.stationery.kind}” is not available in this build — its sheets still export`;
-    else stInfo.textContent = 'Fixed layouts that make their own sheets (a calendar’s dates are generated and cannot be edited).';
+    if (def && o) setText(stInfo, `${def.describe(o)} · drop photos into the empty half of each sheet`);
+    else if (p.stationery) setText(stInfo, `“${p.stationery.kind}” is not available in this build — its sheets still export`);
+    else setText(stInfo, 'Fixed layouts that make their own sheets (a calendar’s dates are generated and cannot be edited).');
     btnStRebuild.hidden = !def;
     marginRow.hidden = !p.sheets.length;
     btnStExport.disabled = !p.sheets.length;
-    btnStExport.textContent = p.sheets.length ? `Export ${p.sheets.length} sheets…` : 'Export sheets…';
+    setText(btnStExport, p.sheets.length ? `Export ${p.sheets.length} sheets…` : 'Export sheets…');
   });
 
   // ----- Arrange -----
@@ -431,7 +432,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
       const o = sheetOutputSize(p, p.sheets[0]);
       lines.push(`Each sheet ${Math.round(o.region.w)}\u00d7${Math.round(o.region.h)} \u2192 ${o.w}\u00d7${o.h} px \u00d7 ${p.sheets.length}`);
     }
-    sizeOut.textContent = lines.join('\n');
+    setText(sizeOut, lines.join('\n'));
     sizeOut.classList.toggle('missing', 'error' in spec || /Too large|at least/.test(sizeOut.textContent));
   });
   row(secExport, 'Format', choice([['jpeg', 'JPEG'], ['png', 'PNG']], () => p0().export.format, v => {
@@ -458,9 +459,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     btnExport.disabled = !outputSize(p);
     btnExportSel.disabled = !getUI().selection.length || !outputSize(p, { ids: getUI().selection.slice() });
     btnCopy.disabled = !outputSize(p, scopeNow());
-    btnCopy.textContent = scopeNow() ? 'Copy selection as PNG' : 'Copy as PNG';
+    setText(btnCopy, scopeNow() ? 'Copy selection as PNG' : 'Copy as PNG');
     btnSheets.hidden = !p.sheets.length;
-    btnSheets.textContent = `Export ${p.sheets.length} sheets…`;
+    setText(btnSheets, `Export ${p.sheets.length} sheets…`);
   });
 
   // ===================== selection =====================
@@ -601,13 +602,13 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const single = selected().length === 1;
     const it = first();
     const a = it?.assetId ? getProject().assets.find(x => x.id === it.assetId) : undefined;
-    photoName.textContent = single && a ? `${a.name}${a.missing ? ' (file not found)' : ''} · ${a.width}×${a.height}` : '';
+    setText(photoName, single && a ? `${a.name}${a.missing ? ' (file not found)' : ''} · ${a.width}×${a.height}` : '');
     photoName.classList.toggle('missing', !!a?.missing);
     photoName.title = a?.path ?? '';
     btnCrop.disabled = btnReplace.disabled = !single;
     btnBg.disabled = !single || !getProject().canvas.frame;
     btnBg.title = getProject().canvas.frame ? 'Make this photo cover the whole frame and send it to the back' : 'Add a frame first (Canvas section)';
-    btnCrop.textContent = it && getUI().cropItem === it.id ? 'Done cropping' : 'Adjust crop';
+    setText(btnCrop, it && getUI().cropItem === it.id ? 'Done cropping' : 'Adjust crop');
   });
 
   // ----- Text -----
@@ -656,9 +657,9 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const s = selected().filter(isCal);
     const c = cal();
     const whole = !!p0().stationery;
-    calInfo.textContent = s.length === 1 && c
+    setText(calInfo, s.length === 1 && c
       ? `${MONTH_NAMES[c.month - 1]} ${c.year} · dates are generated and cannot be edited${whole ? ' · settings apply to the whole calendar' : ''}`
-      : `${s.length} month grids · dates are generated and cannot be edited`;
+      : `${s.length} month grids · dates are generated and cannot be edited`);
   });
 
   // ----- Group (selection belongs to one LayoutGroup) -----
@@ -701,7 +702,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
   syncs.push(() => {
     const g = group();
     if (!g) return;
-    groupInfo.textContent = `${g.itemIds.length} photos · ${TEMPLATES.find(t => t[0] === g.template)?.[1] ?? g.template}`;
+    setText(groupInfo, `${g.itemIds.length} photos · ${TEMPLATES.find(t => t[0] === g.template)?.[1] ?? g.template}`);
     gSelectAll.disabled = getUI().selection.length === g.itemIds.length;
   });
 
@@ -745,7 +746,7 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     const n = selected().filter(i => !i.locked && !i.hidden).length;
     distH.disabled = distV.disabled = n < 3;
     const single = getUI().selection.length <= 1, hasFrame = !!getProject().canvas.frame;
-    alignHint.textContent = !single ? 'Aligns to the selection bounds.' : hasFrame ? 'Aligns to the frame.' : 'One item aligns to the frame — add a frame first.';
+    setText(alignHint, !single ? 'Aligns to the selection bounds.' : hasFrame ? 'Aligns to the frame.' : 'One item aligns to the frame — add a frame first.');
     for (const b of alignBtns) b.disabled = single && !hasFrame;
     sameBox.hidden = getUI().selection.length < 2;
   });
@@ -762,15 +763,15 @@ export function createInspector(el: HTMLElement, handlers: InspectorHandlers) {
     secPhoto.hidden = none || !s.every(isPhoto);
     secText.hidden = none || !s.every(isText);
     secCal.hidden = none || !s.every(isCal);
-    if (none) header.textContent = 'Nothing selected';
+    if (none) setText(header, 'Nothing selected');
     else if (s.length === 1) {
       const it = s[0];
       const kind = it.kind === 'photo' ? 'Photo' : it.kind === 'text' ? 'Text' : 'Calendar';
-      header.textContent = `${kind}${it.locked ? ' (locked)' : ''}${it.hidden ? ' (hidden)' : ''}`;
-    } else header.textContent = `${s.length} items selected`;
+      setText(header, `${kind}${it.locked ? ' (locked)' : ''}${it.hidden ? ' (hidden)' : ''}`);
+    } else setText(header, `${s.length} items selected`);
     for (const f of syncs) f();
   }
-  subscribe(render);
+  subscribeFrame(render);
   render();
   return { render };
 }

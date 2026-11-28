@@ -1277,19 +1277,41 @@ pub fn encode_to_file(
     let mut rgb: Option<RgbImage> = None;
     let res = match format {
         ExportFormat::Jpeg => {
-            let rgb: RgbImage = if has_alpha {
-                flatten_on_white(img)
-            } else {
-                img.convert()
-            };
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut w_file,
-                quality.clamp(1, 100),
-            );
-            if let Some(d) = dpi {
-                enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(d));
+            let q = quality.clamp(1, 100);
+            let (w, h) = img.dimensions();
+            match (u16::try_from(w), u16::try_from(h)) {
+                // The SIMD `jpeg-encoder` (the one previews use), set up to write what `image`'s encoder wrote:
+                // baseline, standard tables, no chroma subsampling (4:4:4) at every quality. It reads the RGBA
+                // buffer directly (alpha ignored), so an opaque export needs no RGB copy either.
+                (Ok(w16), Ok(h16)) => {
+                    let mut enc = jpeg_encoder::Encoder::new(&mut w_file, q);
+                    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+                    if let Some(d) = dpi {
+                        enc.set_density(jpeg_encoder::PixelDensity::dpi(d));
+                    }
+                    let r = if has_alpha {
+                        let rgb = flatten_on_white(img);
+                        enc.encode(rgb.as_raw(), w16, h16, jpeg_encoder::ColorType::Rgb)
+                    } else {
+                        enc.encode(img.as_raw(), w16, h16, jpeg_encoder::ColorType::Rgba)
+                    };
+                    r.map_err(|e| image::ImageError::IoError(std::io::Error::other(e.to_string())))
+                }
+                // A side over 65535 px is beyond baseline JPEG anyway; let `image` report it its own way.
+                _ => {
+                    let rgb: RgbImage = if has_alpha {
+                        flatten_on_white(img)
+                    } else {
+                        img.convert()
+                    };
+                    let mut enc =
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w_file, q);
+                    if let Some(d) = dpi {
+                        enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(d));
+                    }
+                    enc.encode_image(&rgb)
+                }
             }
-            enc.encode_image(&rgb)
         }
         ExportFormat::Png => {
             // PngEncoder (unlike `write_to`) needs only `Write`, so it can go through PhysInjector.

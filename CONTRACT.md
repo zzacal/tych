@@ -710,6 +710,33 @@ Rules: a benchmark never changes production behaviour (no bench-only branches in
 results are machine-specific and stay out of git; compare only runs taken on the same machine, window size and
 refresh rate (the result file records them and compare warns when they differ).
 
+## v10 — Interaction performance (adds to v9; measured with the v9 benchmarks)
+
+Rules the editor now relies on. Break one and the matching work counter in `npm run bench:ui` goes back up.
+
+- **Panels sync once per animation frame** (`subscribeFrame` in `src/dom.ts`): tray, layers, inspector and the
+  toolbar / status bar / window title follow the store a frame later, never inside the input handler. Code (and
+  test scripts) must read state from the store, not from panel DOM, right after an action. The canvas still
+  renders synchronously.
+- **Panel syncs write only what changed**: use `setText` / `setTitle` / `setHidden` / `setAttr` from `src/dom.ts` for
+  anything set on every sync. Assigning an unchanged `textContent` re-lays-out the panel (that was 4.7 ms of a
+  17.5 ms drag frame at 200 photos).
+- **The window title is set only when it changes** (`platform.setWindowTitle`): it is an IPC call in Tauri.
+- **Canvas, three levels of redraw**:
+  1. hover-only changes (group gutters, lit gutter, Alt distances) → `scheduleOverlay()`: ui layer only, and only
+     when the overlay differs. Group gutters are memoised per project + group.
+  2. `render()` reconciles item nodes only when the items array, the edited item, the drag order or a preview image
+     changed (the store keeps the items array for selection / view changes; `canvas.refresh()` marks images dirty).
+  3. `render()` repaints the document layer only when the project, the item nodes, the view, the crop / swap state,
+     the theme or the stage size changed. Anything that changes what the document layer shows WITHOUT going through
+     the store or a Konva node attribute must set `docDirty` (the swap drag does).
+- **Preview queue order**: the canvas now asks for its previews before the tray asks for thumbnails (the tray syncs a
+  frame later), so the first few canvas previews start first; thumbnails still take priority for every slot after
+  that, and one decode still fills both sizes.
+- **JPEG export** uses the SIMD `jpeg-encoder`, configured to match what `image` wrote: baseline, 4:4:4 at every
+  quality, JFIF density from `ppi`; an opaque image is encoded straight from the RGBA buffer. Files are a few
+  percent larger than before at the same quality. Sides over 65535 px fall back to `image`'s encoder.
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),
