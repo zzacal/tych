@@ -6,11 +6,11 @@
 //
 // Options: --n 50,200 (photo counts)  --frames 120  --runs 3  --only drag,pan (scenarios)  --fixtures photos200,calendar
 //          --cpu 4 (CPU throttle factor)  --headless  --viewport 1600x1000  --skip-build  --url <already running app>
-//          --browser <exe>  --port <cdp port>  --photos <dir of real photos, Tauri mode>
+//          --dist <built bundle to serve instead of building>  --browser <exe>  --port <cdp port>  --photos <dir of real photos, Tauri mode>
 import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { ROOT, acquireLock, aggregate, baseMeta, parseArgs, pinPids, pinSelf, printMetrics, writeResult } from './lib.mjs';
 
@@ -102,14 +102,16 @@ const freePort = () => new Promise((res, rej) => {
 
 async function startApp() {
   if (args.url) return String(args.url);
-  if (!args['skip-build']) {
+  // --dist <folder>: serve an already built bundle (e.g. a snapshot of the previous state for a back-to-back A/B)
+  const dist = args.dist ? resolve(String(args.dist)) : join(ROOT, 'dist');
+  if (!args['skip-build'] && !args.dist) {
     log('Building the production bundle (npm run build)...');
     const r = spawnSync('npm run build', { cwd: ROOT, shell: true, stdio: ['ignore', 'ignore', 'inherit'] });
     if (r.status !== 0) throw new Error('npm run build failed');
   }
-  if (!existsSync(join(ROOT, 'dist/index.html'))) throw new Error('dist/ is missing - run without --skip-build');
+  if (!existsSync(join(dist, 'index.html'))) throw new Error(`${dist} has no index.html - run without --skip-build / --dist`);
   const port = await freePort(), url = `http://127.0.0.1:${port}/`;
-  const p = spawn(process.execPath, [join(ROOT, 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], { cwd: ROOT, stdio: 'ignore' });
+  const p = spawn(process.execPath, [join(ROOT, 'node_modules/vite/bin/vite.js'), 'preview', '--outDir', dist, '--port', String(port), '--strictPort', '--host', '127.0.0.1'], { cwd: ROOT, stdio: 'ignore' });
   children.push(p);
   await waitFor(async () => p.exitCode === null && (await fetch(url)).ok, `the preview server on ${url}`, 30000);
   if (p.exitCode !== null) throw new Error('vite preview exited');
@@ -280,7 +282,7 @@ async function startup(cdp, url) {
     put('startup/domContentLoadedMs', m.dcl, 'ms');
     put('startup/firstContentfulPaintMs', m.fcp, 'ms');
   }
-  const assets = join(ROOT, 'dist/assets');
+  const assets = join(args.dist ? resolve(String(args.dist)) : join(ROOT, 'dist'), 'assets');
   if (!args.url && existsSync(assets)) {
     const size = (re) => readdirSync(assets).filter(f => re.test(f)).reduce((s, f) => s + statSync(join(assets, f)).size, 0) / 1024;
     put('startup/bundleJsKB', size(/\.js$/), 'KB');

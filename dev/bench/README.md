@@ -131,6 +131,21 @@ encoding, per-stage breakdown) on generated 12 and 24 MP JPEGs. `--dev` runs the
   metrics, and by less than 10 % on all of them. Work counters are exact, so they count from 2 %.
   `--threshold 5` lowers the 10 %; take two runs per side before trusting anything that small.
 
+## A/B on the same machine state
+
+A baseline from an hour ago may have been taken on a quieter or busier machine (the same code measured 15 % apart
+here once another program started using the CPU). For a before/after that can be trusted, measure both sides back
+to back from built bundles:
+
+```
+cp -r dist bench-results/.ab/before          # snapshot the bundle before changing the code
+npm run build                                # ...change the code, build again
+node dev/bench/ab.mjs myopt bench-results/.ab/before dist --fixtures photos200 --only drag,select
+```
+
+`ab.mjs` runs `bench:ui --dist <bundle>` for each side and prints the comparison (`--dist` serves an existing
+bundle instead of building). The Rust suite has no such mode: there, check the stages you did not touch as a control.
+
 ## Options (`bench:ui`)
 
 `--n 50,200` photo counts · `--frames 120` · `--runs 3` · `--only drag,pan` · `--fixtures photos200,calendar` ·
