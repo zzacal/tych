@@ -25,3 +25,6 @@ dist-ssr
 
 # local logs
 *.log
+
+# benchmark results (machine-specific; see dev/bench/README.md)
+bench-results/

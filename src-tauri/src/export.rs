@@ -1431,3 +1431,7 @@ where
 #[cfg(test)]
 #[path = "export_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "export_bench.rs"]
+mod export_bench;

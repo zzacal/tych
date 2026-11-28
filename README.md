@@ -78,6 +78,18 @@ node dev/cdp-eval.mjs script.js                            # evaluates JS in the
 
 In dev builds `window.__tychDev = { store, actions, importPaths, api }` is available for scripts.
 
+### Benchmarks
+
+```
+npm run bench:store -- --label baseline    # store / snapping micro-benchmarks
+npm run bench:ui -- --label baseline       # the app in Edge/Chrome: frame cost of drag / pan / zoom / hover, open, startup
+npm run bench:rust -- baseline             # preview + export pipeline (release build)
+npm run bench:compare -- baseline after    # what changed between two labels
+```
+
+Results land in `bench-results/<label>/` (git-ignored, machine-specific). What every metric means, the real-window
+(`--tauri`) mode and the options: `dev/bench/README.md`.
+
 ## Layout
 
 ```
@@ -89,4 +101,5 @@ src/            TypeScript UI: model.ts (types), arrange.ts (pure layout engine)
 src-tauri/src/  imaging.rs (EXIF-aware probe + cached previews), export.rs (full-res render from originals),
                 project.rs (save/load with relative paths), lib.rs (commands)
 dev/            canvas harness, test-image generator, CDP driver
+dev/bench/      benchmarks: store.bench.ts, run.mjs + page.js (UI over CDP), compare.mjs; scripts/bench-rust.sh
 ```

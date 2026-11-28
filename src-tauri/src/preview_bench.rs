@@ -43,7 +43,7 @@ fn synth_photo(w: u32, h: u32, seed: u64) -> RgbImage {
     img
 }
 
-fn photos() -> Vec<PathBuf> {
+pub(crate) fn photos() -> Vec<PathBuf> {
     let dir = std::env::temp_dir().join("tych-bench-photos");
     std::fs::create_dir_all(&dir).unwrap();
     let specs = [
@@ -71,8 +71,15 @@ fn photos() -> Vec<PathBuf> {
         .collect()
 }
 
-fn ms(t: Instant) -> f64 {
+pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Machine-readable result line (collected by scripts/bench-rust.sh): `BENCH {"id":…,"value":…,"unit":…}`.
+/// `id` is stable, lowercase, slash-separated and does not include the build profile; `unit` is "ms" or "MB".
+pub(crate) fn bench_line(id: &str, value: f64, unit: &str) {
+    assert!(value.is_finite(), "{id}: {value}");
+    eprintln!("BENCH {{\"id\":\"{id}\",\"value\":{value:.3},\"unit\":\"{unit}\"}}");
 }
 
 #[test]
@@ -99,6 +106,8 @@ fn preview_bench() {
         paths.len(),
         import_ms / paths.len() as f64
     );
+    bench_line("rust/preview/import-4-files", import_ms, "ms");
+    bench_line("rust/preview/import-per-file", import_ms / paths.len() as f64, "ms");
 
     // Sequential: 256 cold, then 2048, then both warm.
     let cache = cache_root.join("seq");
@@ -125,6 +134,10 @@ fn preview_bench() {
             ib.height(),
             t256 + t2048
         );
+        let stem = f.file_stem().unwrap().to_string_lossy().to_lowercase();
+        bench_line(&format!("rust/preview/{stem}/cold-256"), t256, "ms");
+        bench_line(&format!("rust/preview/{stem}/then-2048"), t2048, "ms");
+        bench_line(&format!("rust/preview/{stem}/warm-both"), warm, "ms");
     }
 
     // Breakdown for the first 12 MP file: decode / resize / encode.
@@ -146,6 +159,10 @@ fn preview_bench() {
         eprintln!(
             "[{profile}] breakdown 12 MP: decode {dec:.0} ms, resize->2048 {rs1:.1} ms, 2048->256 {rs2:.1} ms, encode both {enc:.1} ms"
         );
+        bench_line("rust/preview/breakdown-12mp/decode", dec, "ms");
+        bench_line("rust/preview/breakdown-12mp/resize-to-2048", rs1, "ms");
+        bench_line("rust/preview/breakdown-12mp/resize-2048-to-256", rs2, "ms");
+        bench_line("rust/preview/breakdown-12mp/encode-both", enc, "ms");
     }
 
     // Concurrent, like the frontend: all files, both sizes requested at once (bounded by rayon's pool).
@@ -164,5 +181,6 @@ fn preview_bench() {
         "[{profile}] concurrent 256+2048 for {} files: {par:.0} ms wall",
         files.len()
     );
+    bench_line("rust/preview/concurrent-4-files-wall", par, "ms");
     let _ = std::fs::remove_dir_all(&cache_root);
 }

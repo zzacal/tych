@@ -9,6 +9,11 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "bench": "node dev/bench/store.mjs && node dev/bench/run.mjs",
+    "bench:store": "node dev/bench/store.mjs",
+    "bench:ui": "node dev/bench/run.mjs",
+    "bench:rust": "bash scripts/bench-rust.sh",
+    "bench:compare": "node dev/bench/compare.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -425,7 +425,7 @@ pub fn get_preview_cached(
 
 #[cfg(test)]
 #[path = "preview_bench.rs"]
-mod preview_bench;
+pub(crate) mod preview_bench;
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -684,6 +684,32 @@ already written. No Rust change: it is N ordinary `export_collage` calls.
 `npx tsc --noEmit` clean, `npx vitest run` green (new: `src/stationery/calendar.test.ts`, `src/exportsheets.test.ts`,
 the `stationery (v8)` block in `src/store.test.ts`), `npm run build` clean. Rust is untouched by design.
 
+## v9 — Benchmarks (adds to v8; changes no behaviour)
+
+Performance work is measured before and after. Three suites write `bench-results/<label>/<suite>.json`
+(`{ meta, metrics: [{ id, value, unit, min?, max? }] }`, every metric lower-is-better, `value` = median of the runs,
+`min`/`max` = the noise band) and `npm run bench:compare -- <base> <new>` reports what moved outside the noise.
+Full metric reference: `dev/bench/README.md`.
+
+- **store** (`npm run bench:store`, `dev/bench/store.bench.ts`): commit / undo / reconcile keys / snapping / arrange at
+  50, 200 and 1000 photos. Runs under vitest with its own config; `npm test` does not pick it up.
+- **ui** (`npm run bench:ui`, `dev/bench/run.mjs` + `page.js`): the production bundle in Edge/Chrome over CDP, or the real
+  window with `--tauri`. Drives the app only through `window.__tych` / `window.__tychDev` and synthetic pointer / wheel
+  events on the stage — **those hooks and the stage's pointer handling are therefore part of the contract**: keep
+  `store`, `actions`, `canvas`, `renderCtx`, `buildExportRequest`, `addFiles` (browser) / `importPaths` (Tauri) on them,
+  and keep synthetic `PointerEvent`s working (the `setPointerCapture` try/catch in canvas.ts).
+  Headline metric: `taskMsPerFrame` (main-thread time per frame) per scenario (drag, pan, zoom, hover, hoverGrouped,
+  select, liveEdit, marquee) and fixture (photosN, photosNfx, calendar). Work counters (layer redraws, images / shadows
+  drawn, `JSON.stringify` calls, panel DOM mutations, title writes, IPC calls per frame) are deterministic and are the
+  first thing to check after an optimisation. Perceived-speed proxies: `open/meanPreviewMs` (average time a photo stays
+  a grey placeholder), `open/first…`/`all…`, `startup/*`.
+- **rust** (`npm run bench:rust`, `scripts/bench-rust.sh`): the ignored tests `preview_bench` and `export_bench`; each
+  number is also printed as a `BENCH {"id","value","unit"}` line, which the script collects.
+
+Rules: a benchmark never changes production behaviour (no bench-only branches in `src/` or the non-test Rust code);
+results are machine-specific and stay out of git; compare only runs taken on the same machine, window size and
+refresh rate (the result file records them and compare warns when they differ).
+
 ## Definition of done (every worker)
 
 `npx tsc --noEmit` clean (ignore errors solely in files you don't own while others are mid-edit, re-check at end),
